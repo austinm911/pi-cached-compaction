@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { contentText, type Message } from "@earendil-works/pi-ai";
+import { contentText, getCurrentSystemMessage, getSystemMessageText, type Message, type SystemMessage } from "@earendil-works/pi-ai";
 import {
 	buildSessionProjection,
 	convertToLlm,
@@ -19,6 +19,26 @@ const OUTPUT_LIMIT_KEYS = new Set(["max_tokens", "max_output_tokens", "max_compl
 const PI_PROMPT_CHARS = 1_200;
 
 export type Payload = Record<string, unknown>;
+
+/**
+ * The messages as the provider received them when a before_agent_start handler replaced the system prompt.
+ * Pi keeps the transcript's structured prompt and projects the replacement onto each request: one leading
+ * system message holding the replacement text and the current tools, with every other system message dropped
+ * (AgentSession._installAgentForcedPromptProjection). `prompt` is ctx.getSystemPrompt() at capture time, which
+ * Pi keeps in step with what the provider sees; when it renders the same as the transcript, nothing was forced.
+ */
+export function projectSystemPrompt(messages: AgentMessage[], prompt: string | undefined): AgentMessage[] {
+	if (prompt === undefined) return messages;
+	const current = getCurrentSystemMessage(messages);
+	if (current && getSystemMessageText(current) === prompt) return messages;
+	const head: SystemMessage = {
+		role: "system",
+		content: prompt,
+		...(current?.toolsAdded ? { toolsAdded: current.toolsAdded } : {}),
+		timestamp: current?.timestamp ?? Date.now(),
+	};
+	return [head, ...messages.filter((message) => message.role !== "system")];
+}
 
 /** The captured provider payload whose cache entry a summary request extends, and the field that holds its messages. */
 export interface CachedPrefix {

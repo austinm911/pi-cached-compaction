@@ -12,6 +12,7 @@ import {
 	keptStart,
 	messageArrayKey,
 	piCompactionInput,
+	projectSystemPrompt,
 	summaryInstruction,
 	summaryPayload,
 	trailingMessages,
@@ -44,6 +45,8 @@ interface CapturedRequest {
 	payload?: Payload;
 	model: Model<Api>;
 	at: number;
+	/** The system prompt the provider saw. Pi resets a before_agent_start replacement when the run settles, so it is read while the request is in flight. */
+	systemPrompt: string;
 }
 
 /** A compaction that can take the cached path: the request to extend, what the branch added since, and its cache. */
@@ -250,14 +253,14 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		// Cache-warming replays pass through here too, so they keep the same breakpoints and key.
 		const sharedKey = sharedPrefixKey(ctx.model, ctx.cwd);
 		const payload = sharedKey ? withSharedPrefixCache(event.payload, sharedKey) : event.payload;
-		if (transcript) captured = { transcript, payload, model: ctx.model, at: Date.now() };
+		if (transcript) captured = { transcript, payload, model: ctx.model, at: Date.now(), systemPrompt: ctx.getSystemPrompt() };
 		return payload === event.payload ? undefined : payload;
 	});
 	pi.on("message_start", (event, ctx) => {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
 		// The bridge never sends a payload, so its request is captured once its reply starts.
-		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) captured = { transcript, model: ctx.model, at: Date.now() };
+		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) captured = { transcript, model: ctx.model, at: Date.now(), systemPrompt: ctx.getSystemPrompt() };
 	});
 	pi.on("session_start", (_event, ctx) => {
 		// Providers read PI_CACHE_RETENTION on every request, so this runs before the session's first one.
@@ -358,7 +361,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		};
 
 		// The summary must stop where the kept messages start; without text to point at, it would cover them too.
-		const kept = keptStart(event.branchEntries, preparation.firstKeptEntryId, [...request.transcript, ...trailing]);
+		const conversation = projectSystemPrompt([...request.transcript, ...trailing], request.systemPrompt);
+		const kept = keptStart(event.branchEntries, preparation.firstKeptEntryId, conversation);
 		if (!kept) return fallBack("no kept message in the request has text to mark where the summary ends");
 		const instruction: AgentMessage = {
 			role: "user",
@@ -378,7 +382,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const requestInfo = { thinking: thinkingLevel, bridgeFork: prefix === undefined, toolChoiceNone: disableTools, sharedPrefix: false };
 		record.request = requestInfo;
 		const started = Date.now();
-		const sent = [...request.transcript, ...trailing, instruction];
+		const sent = [...conversation, instruction];
 		let response: AssistantMessage;
 		try {
 			response = await ctx.modelRegistry

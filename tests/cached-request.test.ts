@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { checkpointSummary, keptStart, summaryPayload, trailingMessages, withSharedPrefixCache } from "../cached-request.ts";
+import { checkpointSummary, keptStart, projectSystemPrompt, summaryPayload, trailingMessages, withSharedPrefixCache } from "../cached-request.ts";
 
 const user = (text: string, timestamp: number) => ({ role: "user", content: text, timestamp }) as AgentMessage;
 const entry = (id: string, message: AgentMessage) => ({ type: "message", id, parentId: null, timestamp: "", message }) as SessionEntry;
@@ -169,4 +169,21 @@ test("the summary ends with one set of file lists, merged with the previous comp
 	assert.equal(checkpoint.summary, "## Goal\nEdit notes.\n\n<read-files>\na.ts\nb.ts\n</read-files>\n\n<modified-files>\nnotes.txt\nold.txt\n</modified-files>");
 	assert.deepEqual(checkpoint.readFiles, ["a.ts", "b.ts"]);
 	assert.deepEqual(checkpoint.modifiedFiles, ["notes.txt", "old.txt"]);
+});
+
+test("a system prompt a before_agent_start handler replaced leads the summary request, as Pi projects it", () => {
+	const tool = { name: "read", description: "Read a file", parameters: { type: "object", properties: {} } };
+	const base = { role: "system", content: "base prompt", toolsAdded: [tool], timestamp: 1 } as AgentMessage;
+	const update = { role: "system", content: "", sections: { notes: "<notes>n</notes>" }, timestamp: 3 } as AgentMessage;
+	const transcript = [base, user("hi", 2), update, user("again", 4)];
+	assert.deepEqual(projectSystemPrompt(transcript, "forced prompt"), [
+		{ role: "system", content: "forced prompt", toolsAdded: [tool], timestamp: 1 },
+		user("hi", 2),
+		user("again", 4),
+	]);
+});
+
+test("a system prompt that renders the same as the transcript leaves the messages as they are", () => {
+	const transcript = [{ role: "system", content: "base prompt", timestamp: 1 } as AgentMessage, user("hi", 2)];
+	assert.equal(projectSystemPrompt(transcript, "base prompt"), transcript);
 });
