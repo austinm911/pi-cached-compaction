@@ -22,6 +22,7 @@ import {
 	type PrefixMismatch,
 } from "./cached-request.ts";
 import { autoCompactionEnabled, loadConfig } from "./config.ts";
+import { isT3Subagent } from "./t3-lineage.ts";
 import {
 	appendTrace,
 	comparison,
@@ -120,6 +121,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	let pendingTranscript: AgentMessage[] | undefined;
 	let captured: CapturedRequest | undefined;
+	/** Whether T3 Code runs this session as a subagent; asked once, since a thread's lineage never changes. */
+	let subagent: boolean | undefined;
 	let ticker: ReturnType<typeof setInterval> | undefined;
 	let expiryCompaction = false;
 	/** What started the compaction in progress, so its outcome is logged against the same trigger. */
@@ -173,6 +176,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	const compactBeforeExpiry = (ctx: ExtensionContext, remainingMs: number) => {
 		if (!config.compactBeforeExpiry) return;
+		// A finished subagent is not resumed, so a summary written for its next turn would never be read.
+		if (subagent) return trace(ctx, { event: "expiry", action: "skip", reason: "this session is a T3 Code subagent", secondsLeft: Math.ceil(remainingMs / 1000) });
 		const secondsLeft = Math.ceil(remainingMs / 1000);
 		const contextTokens = ctx.getContextUsage()?.tokens ?? undefined;
 		const skip = (reason: string) => trace(ctx, { event: "expiry", action: "skip", reason, secondsLeft, contextTokens });
@@ -262,9 +267,12 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		// The bridge never sends a payload, so its request is captured once its reply starts.
 		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) captured = { transcript, model: ctx.model, at: Date.now(), systemPrompt: ctx.getSystemPrompt() };
 	});
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", async (_event, ctx) => {
+		// T3 Code runs subagents in RPC mode, which has a UI, so ask T3 for the thread's lineage. Subagents rarely
+		// pause for more than five minutes, so they keep the short cache and its cheaper writes.
+		subagent ??= (await isT3Subagent()) === true;
 		// Providers read PI_CACHE_RETENTION on every request, so this runs before the session's first one.
-		applyRetention(config.cacheRetention === "long", ctx.hasUI);
+		applyRetention(config.cacheRetention === "long", ctx.hasUI && !subagent);
 		startTimer(ctx);
 	});
 	pi.on("agent_start", (_event, ctx) => stopTimer(ctx));
