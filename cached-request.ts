@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { contentText, getCurrentSystemMessage, getSystemMessageText, type Message, type SystemMessage } from "@earendil-works/pi-ai";
 import {
@@ -27,10 +28,12 @@ export type Payload = Record<string, unknown>;
  * (AgentSession._installAgentForcedPromptProjection). `prompt` is ctx.getSystemPrompt() at capture time, which
  * Pi keeps in step with what the provider sees; when it renders the same as the transcript, nothing was forced.
  */
-export function projectSystemPrompt(messages: AgentMessage[], prompt: string | undefined): AgentMessage[] {
+export function projectSystemPrompt(messages: AgentMessage[], prompt: string | undefined, capturedTranscript = messages): AgentMessage[] {
 	if (prompt === undefined) return messages;
 	const current = getCurrentSystemMessage(messages);
-	if (current && getSystemMessageText(current) === prompt) return messages;
+	// Later persisted system/tool updates are not evidence that the original prompt was forced.
+	const original = getCurrentSystemMessage(capturedTranscript);
+	if (original && getSystemMessageText(original) === prompt) return messages;
 	const head: SystemMessage = {
 		role: "system",
 		content: prompt,
@@ -41,9 +44,39 @@ export function projectSystemPrompt(messages: AgentMessage[], prompt: string | u
 }
 
 /** The captured provider payload whose cache entry a summary request extends, and the field that holds its messages. */
-export interface CachedPrefix {
-	payload: Payload;
-	key: string;
+export interface PrefixDigest {
+	fields: Record<string, string>;
+	messagesHash: string;
+	count: number;
+}
+
+export type CachedPrefix = { payload: Payload; key: string } | { digest: PrefixDigest; key: string; serviceTier?: string };
+
+export function hashValue(value: unknown): string {
+	return createHash("sha256").update(canonical(value)).digest("hex");
+}
+
+/** Store proof of a prefix, not a second copy of its conversation or tools. */
+export function digestPrefix(payload: Payload, key: string, cacheNeutral: ReadonlySet<string>): PrefixDigest | undefined {
+	const messages = payload[key];
+	if (!Array.isArray(messages)) return undefined;
+	let count = messages.length;
+	while (count > 0 && isTrailingEffort(messages[count - 1])) count--;
+	const fields = Object.fromEntries(Object.entries(payload)
+		.filter(([field]) => field !== key && !OUTPUT_LIMIT_KEYS.has(field) && !cacheNeutral.has(field))
+		.map(([field, value]) => [field, hashValue(value)]));
+	return { fields, messagesHash: hashValue(messages.slice(0, count)), count };
+}
+
+function digestMismatch(digest: PrefixDigest, payload: Payload, key: string, cacheNeutral: ReadonlySet<string>): PrefixMismatch | undefined {
+	const candidate = digestPrefix(payload, key, cacheNeutral);
+	if (!candidate) return { reason: `request has no "${key}" array` };
+	for (const field of new Set([...Object.keys(digest.fields), ...Object.keys(candidate.fields)])) {
+		if (digest.fields[field] !== candidate.fields[field]) return { reason: `recovered request field "${field}" differs` };
+	}
+	const messages = payload[key];
+	if (!Array.isArray(messages) || messages.length <= digest.count) return { reason: "request is shorter than the cached one" };
+	return hashValue(messages.slice(0, digest.count)) === digest.messagesHash ? undefined : { reason: "recovered conversation prefix differs" };
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -119,7 +152,8 @@ function prefixMismatch(captured: Payload, rebuilt: Payload, key: string, cacheN
 		const [before, after] = [canonical(captured[field]), canonical(rebuilt[field])];
 		if (before !== after) return difference(`request field "${field}" differs`, before, after);
 	}
-	const before = captured[key] as unknown[];
+	const before = captured[key];
+	if (!Array.isArray(before)) return { reason: `captured request has no "${key}" array` };
 	const after = rebuilt[key];
 	if (!Array.isArray(after)) return { reason: `request has no "${key}" array` };
 	let end = before.length;
@@ -135,7 +169,12 @@ function prefixMismatch(captured: Payload, rebuilt: Payload, key: string, cacheN
 }
 
 function isTrailingEffort(item: unknown): boolean {
-	return isPlainObject(item) && (item.role === "system" || item.type === "configuration_update");
+	if (!isPlainObject(item)) return false;
+	if (item.type === "configuration_update") return Object.keys(item).every((key) => key === "type" || key === "reasoning") &&
+		isPlainObject(item.reasoning) && typeof item.reasoning.effort === "string" && Object.keys(item.reasoning).length === 1;
+	return item.role === "system" && Object.keys(item).every((key) => key === "role" || key === "content" || key === "output_config") &&
+		Array.isArray(item.content) && item.content.length === 0 && isPlainObject(item.output_config) &&
+		typeof item.output_config.effort === "string" && Object.keys(item.output_config).length === 1;
 }
 
 /**
@@ -171,9 +210,13 @@ export function summaryPayload(
 	if (!isPlainObject(params)) return { reason: "the provider payload is not an object", sharedPrefix: false };
 	const shared = sharedKey ? withSharedPrefixCache(params, sharedKey) : params;
 	const sharedPrefix = shared !== params;
-	const missing = Object.keys(prefix.payload).filter((field) => !(field in shared));
-	const payload = { ...shared, ...Object.fromEntries(missing.map((field) => [field, prefix.payload[field]])) };
-	const mismatch = prefixMismatch(prefix.payload, payload, prefix.key, cacheNeutral);
+	const extras = "payload" in prefix
+		? Object.fromEntries(Object.entries(prefix.payload).filter(([field]) => !(field in shared)))
+		: prefix.serviceTier !== undefined && !("service_tier" in shared) ? { service_tier: prefix.serviceTier } : {};
+	const payload = { ...shared, ...extras };
+	const mismatch = "payload" in prefix
+		? prefixMismatch(prefix.payload, payload, prefix.key, cacheNeutral)
+		: digestMismatch(prefix.digest, payload, prefix.key, cacheNeutral);
 	return mismatch ? { ...mismatch, sharedPrefix } : { payload, sharedPrefix };
 }
 

@@ -18,11 +18,11 @@ import {
 	trailingMessages,
 	withSharedPrefixCache,
 	type CachedPrefix,
-	type Payload,
 	type PrefixMismatch,
 } from "./cached-request.ts";
 import { autoCompactionEnabled, loadConfig } from "./config.ts";
 import { isT3Subagent } from "./t3-lineage.ts";
+import { CHECKPOINT_TYPE, captureIdentity, identityMismatch, makeCheckpoint, restoreCheckpoint } from "./request-checkpoint.ts";
 import {
 	appendTrace,
 	comparison,
@@ -40,14 +40,21 @@ import {
 	type Trigger,
 } from "./trace.ts";
 
-interface CapturedRequest {
+interface RequestCandidate {
 	transcript: AgentMessage[];
-	/** The provider payload, compared before sending. Absent for the Claude bridge, which builds no payload Pi sees and checks the prefix itself. */
-	payload?: Payload;
+	inputEntryId: string | null;
+	identity: ReturnType<typeof captureIdentity>;
+	/** Absent only for the Claude bridge, which checks its own forked conversation. */
+	prefix?: CachedPrefix;
 	model: Model<Api>;
 	at: number;
 	/** The system prompt the provider saw. Pi resets a before_agent_start replacement when the run settles, so it is read while the request is in flight. */
 	systemPrompt: string;
+}
+
+interface CapturedRequest extends RequestCandidate {
+	responseEntryId: string;
+	cache: CacheState;
 }
 
 /** A compaction that can take the cached path: the request to extend, what the branch added since, and its cache. */
@@ -119,8 +126,17 @@ function applyRetention(preferLong: boolean, interactive: boolean): void {
 export default function cachedCompaction(pi: ExtensionAPI) {
 	const config = loadConfig();
 
-	let pendingTranscript: AgentMessage[] | undefined;
+	let pendingTranscript: { messages: AgentMessage[]; inputEntryId: string | null } | undefined;
+	let candidate: RequestCandidate | undefined;
 	let captured: CapturedRequest | undefined;
+	let missingCapture = "no successful request captured since startup";
+	const retention = () => process.env.PI_CACHE_RETENTION ?? "short";
+	const recover = (ctx: ExtensionContext) => {
+		const restored = restoreCheckpoint({ entries: ctx.sessionManager.getBranch(), sessionId: ctx.sessionManager.getSessionId(),
+			model: ctx.model, thinking: pi.getThinkingLevel(), retention: retention() });
+		if ("request" in restored) captured = restored.request;
+		else missingCapture = restored.reason;
+	};
 	/** Whether T3 Code runs this session as a subagent; asked once, since a thread's lineage never changes. */
 	let subagent: boolean | undefined;
 	let ticker: ReturnType<typeof setInterval> | undefined;
@@ -130,6 +146,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	/** This extension's decision for the compaction in progress, shown in the card with its outcome. */
 	let decision: (CompactTrace & { at: string; session: string }) | undefined;
 	let traceError: string | undefined;
+	let cardTimer: ReturnType<typeof setTimeout> | undefined;
+	let pendingCard: TraceRecord[] | undefined;
 
 	const trace = <E extends TraceEvent>(ctx: ExtensionContext, event: E) => {
 		const record = { ...event, at: new Date().toISOString(), session: ctx.sessionManager.getSessionId() };
@@ -162,15 +180,24 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		return new Text(lines.join("\n"), 1, 0);
 	});
 	const showCard = (records: TraceRecord[]) => pi.appendEntry<{ records: TraceRecord[] }>(CARD_TYPE, { records });
+	const flushCard = () => {
+		clearTimeout(cardTimer);
+		cardTimer = undefined;
+		const records = pendingCard;
+		pendingCard = undefined;
+		if (records) showCard(records);
+	};
 
 	const stopTimer = (ctx: ExtensionContext) => {
 		clearInterval(ticker);
 		ticker = undefined;
 		if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
 	};
-	const forget = (ctx: ExtensionContext) => {
+	const forget = (ctx: ExtensionContext, reason: string) => {
 		pendingTranscript = undefined;
+		candidate = undefined;
 		captured = undefined;
+		missingCapture = reason;
 		stopTimer(ctx);
 	};
 
@@ -217,7 +244,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	const startTimer = (ctx: ExtensionContext, compactAtExpiry = true) => {
 		stopTimer(ctx);
-		const readExpiry = () => (ctx.model ? cacheState(ctx.model, ctx.sessionManager.getBranch()).expiresAt : undefined);
+		// A warmer's usage has no request-prefix identity, so it cannot extend this proof's lifetime.
+		const readExpiry = () => captured?.cache.expiresAt;
 		const firstExpiry = readExpiry();
 		if (firstExpiry === undefined) return;
 		let expiresAt = firstExpiry;
@@ -248,8 +276,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	// context_with_system fires only for main-agent LLM calls, right before their payload.
 	// Cache-warming replays and other extensions' one-off calls send a payload without it.
-	pi.on("context_with_system", (event) => {
-		pendingTranscript = [...event.messages];
+	pi.on("context_with_system", (event, ctx) => {
+		pendingTranscript = { messages: structuredClone(event.messages), inputEntryId: ctx.sessionManager.getLeafId() };
 	});
 	pi.on("before_provider_request", (event, ctx) => {
 		const transcript = pendingTranscript;
@@ -258,14 +286,46 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		// Cache-warming replays pass through here too, so they keep the same breakpoints and key.
 		const sharedKey = sharedPrefixKey(ctx.model, ctx.cwd);
 		const payload = sharedKey ? withSharedPrefixCache(event.payload, sharedKey) : event.payload;
-		if (transcript) captured = { transcript, payload, model: ctx.model, at: Date.now(), systemPrompt: ctx.getSystemPrompt() };
+		if (transcript) {
+			const key = messageArrayKey(payload);
+			candidate = key ? { transcript: transcript.messages, inputEntryId: transcript.inputEntryId,
+				prefix: { payload: structuredClone(payload), key }, model: ctx.model, at: Date.now(), systemPrompt: ctx.getSystemPrompt(),
+				identity: captureIdentity(ctx.model, pi.getThinkingLevel(), retention()) } : undefined;
+		}
 		return payload === event.payload ? undefined : payload;
 	});
 	pi.on("message_start", (event, ctx) => {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
 		// The bridge never sends a payload, so its request is captured once its reply starts.
-		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) captured = { transcript, model: ctx.model, at: Date.now(), systemPrompt: ctx.getSystemPrompt() };
+		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) candidate = {
+			transcript: transcript.messages, inputEntryId: transcript.inputEntryId, model: ctx.model, at: Date.now(), systemPrompt: ctx.getSystemPrompt(),
+			identity: captureIdentity(ctx.model, pi.getThinkingLevel(), retention()),
+		};
+	});
+	pi.on("turn_end", (event, ctx) => {
+		const request = candidate;
+		candidate = undefined;
+		const message = event.message;
+		if (!request || message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") return;
+		if (identityMismatch(request.identity, ctx.model, pi.getThinkingLevel(), retention()) ||
+			message.provider !== request.model.provider || message.model !== request.model.id || message.api !== request.model.api) {
+			forget(ctx, "the response used a different model or provider route");
+			pi.appendEntry(CHECKPOINT_TYPE, { state: "unavailable", reason: missingCapture });
+			return;
+		}
+		const entries = ctx.sessionManager.getBranch();
+		const responseIndex = entries.findIndex((entry) => entry.id === event.messageEntryId);
+		if (responseIndex < 0) return;
+		const cache = cacheState(request.model, entries.slice(0, responseIndex + 1));
+		// Publish only a successful request and its own cache usage, never an in-flight attempt.
+		captured = { ...request, responseEntryId: event.messageEntryId, cache };
+		if (request.prefix && "payload" in request.prefix) {
+			pi.appendEntry(CHECKPOINT_TYPE, makeCheckpoint({ entries, inputEntryId: request.inputEntryId,
+				responseEntryId: event.messageEntryId, sessionId: ctx.sessionManager.getSessionId(),
+				transcript: request.transcript, systemPrompt: request.systemPrompt, payload: request.prefix.payload,
+				model: request.model, identity: request.identity, at: request.at, cache }));
+		}
 	});
 	pi.on("session_start", async (_event, ctx) => {
 		// T3 Code runs subagents in RPC mode, which has a UI, so ask T3 for the thread's lineage. Subagents rarely
@@ -273,6 +333,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		subagent ??= (await isT3Subagent()) === true;
 		// Providers read PI_CACHE_RETENTION on every request, so this runs before the session's first one.
 		applyRetention(config.cacheRetention === "long", ctx.hasUI && !subagent);
+		recover(ctx);
 		startTimer(ctx);
 	});
 	pi.on("agent_start", (_event, ctx) => stopTimer(ctx));
@@ -291,10 +352,14 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		// Interactive mode redraws the chat on compaction_end, which Pi emits after this handler
 		// returns; a card appended now would be drawn above the summary.
 		const records = decision ? [decision, result] : [result];
-		setTimeout(() => showCard(records), 0);
+		flushCard();
+		if (ctx.hasUI) {
+			pendingCard = records;
+			cardTimer = setTimeout(flushCard, 0);
+		} else showCard(records);
 		decision = undefined;
 		compactionTrigger = undefined;
-		forget(ctx);
+		forget(ctx, "the conversation was compacted; waiting for its next successful request");
 	});
 	pi.on("session_compact_failed", (event, ctx) => {
 		const failed = trace(ctx, { event: "failed", trigger: compactionTrigger ?? event.reason, aborted: event.aborted, error: event.errorMessage });
@@ -304,28 +369,28 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		decision = undefined;
 		compactionTrigger = undefined;
 	});
-	pi.on("model_select", (_event, ctx) => forget(ctx));
+	pi.on("model_select", (_event, ctx) => forget(ctx, "the selected model changed"));
 	pi.on("session_tree", (_event, ctx) => {
-		forget(ctx);
+		forget(ctx, "the active session branch changed");
+		recover(ctx);
 		startTimer(ctx);
 	});
-	pi.on("session_shutdown", (_event, ctx) => stopTimer(ctx));
+	pi.on("session_shutdown", (_event, ctx) => {
+		stopTimer(ctx);
+		flushCard();
+	});
 
 	/** Whether a compaction now could take the cached path, short of the prefix check that runs when it does. */
 	const checkCachedPath = (entries: SessionEntry[], model: Model<Api> | undefined): CachedPath | { reason: string } => {
 		const request = captured;
-		if (!request) return { reason: "no request since the session started or compacted, or since the model or branch changed" };
-		if (model?.provider !== request.model.provider || model.id !== request.model.id) return { reason: "the model changed since the last request" };
-		let prefix: CachedPrefix | undefined;
-		if (request.payload) {
-			const key = messageArrayKey(request.payload);
-			if (!key) return { reason: `${request.model.api} requests are not supported` };
-			prefix = { payload: request.payload, key };
-		}
+		if (!request) return { reason: missingCapture };
+		const changed = identityMismatch(request.identity, model, pi.getThinkingLevel(), retention());
+		if (changed) return { reason: changed };
+		const prefix = request.prefix;
 		const trailing = trailingMessages(entries, request.transcript);
 		if ("reason" in trailing) return { reason: `the conversation changed since the last request: ${trailing.reason}` };
 		// A cold cache makes the full prompt cost more than Pi's compaction, which sends only the summarized messages.
-		const cache = cacheState(request.model, entries);
+		const cache = request.cache;
 		if (!cache.cached) return { reason: "the last request did not use the prompt cache" };
 		if (cache.expiresAt !== undefined && Date.now() >= cache.expiresAt) return { reason: "the prompt cache has expired" };
 		return { request, prefix, trailing: trailing.messages, cache };
@@ -369,7 +434,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		};
 
 		// The summary must stop where the kept messages start; without text to point at, it would cover them too.
-		const conversation = projectSystemPrompt([...request.transcript, ...trailing], request.systemPrompt);
+		const conversation = projectSystemPrompt([...request.transcript, ...trailing], request.systemPrompt, request.transcript);
 		const kept = keptStart(event.branchEntries, preparation.firstKeptEntryId, conversation);
 		if (!kept) return fallBack("no kept message in the request has text to mark where the summary ends");
 		const instruction: AgentMessage = {
@@ -404,6 +469,15 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 				...(prefix
 					? {
 						onPayload: (params: unknown) => {
+							const changed = identityMismatch(request.identity, ctx.model, pi.getThinkingLevel(), retention());
+							if (changed) {
+								mismatch = { reason: changed };
+								throw new Error(PREFIX_MISMATCH);
+							}
+							if (cache.expiresAt !== undefined && Date.now() >= cache.expiresAt) {
+								mismatch = { reason: "the prompt cache expired before the summary request was sent" };
+								throw new Error(PREFIX_MISMATCH);
+							}
 							const built = summaryPayload(params, prefix, sharedKey, cacheNeutral);
 							requestInfo.sharedPrefix = built.sharedPrefix;
 							if ("reason" in built) {

@@ -183,6 +183,12 @@ test("a system prompt a before_agent_start handler replaced leads the summary re
 	]);
 });
 
+test("a later system update does not turn an ordinary captured prompt into a forced replacement", () => {
+	const captured: AgentMessage[] = [{ role: "system", content: "base prompt", timestamp: 1 }, user("hi", 2)];
+	const conversation: AgentMessage[] = [...captured, { role: "system", content: "", sections: { notes: "new notes" }, timestamp: 3 }];
+	assert.equal(projectSystemPrompt(conversation, "base prompt", captured), conversation);
+});
+
 test("a system prompt that renders the same as the transcript leaves the messages as they are", () => {
 	const transcript = [{ role: "system", content: "base prompt", timestamp: 1 } as AgentMessage, user("hi", 2)];
 	assert.equal(projectSystemPrompt(transcript, "base prompt"), transcript);

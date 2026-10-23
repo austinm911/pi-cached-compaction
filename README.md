@@ -1,5 +1,7 @@
 # pi-cached-compaction
 
+This fork adds verified warm-request recovery after a Pi restart or reload, plus T3 main-thread/subagent retention handling. Upstream: [nicobailon/pi-cached-compaction](https://github.com/nicobailon/pi-cached-compaction).
+
 Pi compaction that reads the prompt cache your session already built. On big sessions it costs a fraction of Pi's, and the summary is written from the full tool output instead of 2,000-character excerpts.
 
 https://github.com/user-attachments/assets/04cec926-4eaa-411b-ad1c-33aba6109323
@@ -46,10 +48,22 @@ The provider reads nearly all of it from the cache at about a tenth of the input
 ## Install
 
 ```bash
-pi install npm:pi-cached-compaction
+pi install git:github.com/austinm911/pi-cached-compaction
 ```
 
-Then run `/reload`. It needs Pi 0.87.0 or newer, and everything is on by default.
+Then run `/reload` in an idle session. This fork needs Pi 1.4.0 or newer. Existing running processes keep their previously loaded extension until reloaded or restarted.
+
+### Recovery after a restart
+
+After a successful agent request, the extension records a context-free checkpoint in the existing session file. It stores entry references, request/cache settings and prefix hashes, not another copy of the conversation or provider payload. If an extension replaced the system prompt, only its difference from the persisted prompt is stored. A `service_tier` overlay is also preserved when present. These records remain local with the session.
+
+On resume, recovery requires the same session, branch history, model/route/serializer, thinking and retention settings, a matching successful response, and a known unexpired cache lifetime. The captured identity, including hashed routing headers, is rechecked before compaction and immediately before sending, alongside the summary's serialized prefix. Missing or changed context, expired caches and unsupported transformations keep Pi's normal fallback. The Claude bridge retains its live fork behavior but has no checkpoint recovery.
+
+Only requests completed after this fork was loaded can create recoverable checkpoints. It cannot reconstruct captures missing from older sessions. Failed attempts and other models' usage cannot establish eligibility. Cache-warming usage does not identify its exact prefix, so it does not extend a checkpoint's proven lifetime. Recovery predicts cache eligibility, not guaranteed server residence or billing.
+
+T3 can retire idle Pi processes before the one-hour cache expires. A checkpoint permits a warm resume but cannot run the pre-expiry timer while Pi is stopped. This fork does not start model requests during shutdown or change T3's process lifetime.
+
+For development, run `npm test`, `npm run typecheck`, and `npm run test:integration`. The integration test runs real Pi sessions and manual compaction across separate processes with a synthetic provider transport. It does not make network requests or measure provider cache savings.
 
 ## What you'll see
 

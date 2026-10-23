@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.1.1-fork.1] - 2026-10-23
+
+- Persist successful request checkpoints as session-entry references and prefix hashes, with compact forced-prompt reconstruction data. Restore eligible warm requests after restart or reload without copying raw provider payloads.
+- Correlate capture with a successful finalized response. Ignore failed attempts and other models when establishing cache state.
+- Reject expired or changed recovered prefixes before sending. Preserve fallback for non-reconstructible context and unknown lifetime.
+- Preserve later native system/tool updates instead of misidentifying them as a forced prompt. Exclude only effort-only trailing configuration markers from prefix comparison.
+- Flush deferred compaction cards before session shutdown and append synchronously in headless SDK sessions.
+- Require Pi 1.4.0. Add checkpoint regressions and separate-process SDK manual-compaction coverage using a synthetic transport.
+
 ## [0.1.0] - 2026-10-22
 
 First release. Needs Pi 0.87.0 or newer.

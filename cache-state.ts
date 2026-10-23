@@ -1,4 +1,4 @@
-import type { Api, Model, OpenAIResponsesCompat } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 /** Anthropic's cache lifetimes, for a provider that reports the tier it wrote but declares no lifetime (the Claude bridge). */
@@ -12,7 +12,8 @@ const OPENAI_MIN_LIFETIME_SECONDS = 1800;
 
 /** GPT-5.6 and later: Pi sends them prompt_cache_options, and OpenAI keeps their cache at least 30 minutes. */
 export function hasExplicitPromptCache(model: Model<Api>): boolean {
-	return model.api === "openai-responses" && (model.compat as OpenAIResponsesCompat | undefined)?.supportsExplicitPromptCacheMode === true;
+	return model.api === "openai-responses" && model.compat !== undefined &&
+		"supportsExplicitPromptCacheMode" in model.compat && model.compat.supportsExplicitPromptCacheMode === true;
 }
 
 export interface CacheState {
@@ -40,13 +41,15 @@ export function cacheState(model: Model<Api>, entries: SessionEntry[]): CacheSta
 			refreshedAt = reported = undefined;
 			replied = false;
 		} else if (entry.type === "message" && entry.message.role === "assistant") {
+			if (entry.message.provider !== model.provider || entry.message.model !== model.id || entry.message.api !== model.api) continue;
+			// Failed attempts cannot change either the proven lifetime or refresh time.
+			if (entry.message.stopReason === "error" || entry.message.stopReason === "aborted") continue;
 			const { cacheRead, cacheWrite, cacheWrite1h } = entry.message.usage;
 			if (cacheWrite > 0 && cacheWrite1h !== undefined) reported = cacheWrite1h > 0 ? "long" : "short";
-			// A failed request may never have reached the cache, so it neither refreshes nor clears it.
-			if (entry.message.stopReason === "error" || entry.message.stopReason === "aborted") continue;
 			replied = true;
 			refreshedAt = cacheRead + cacheWrite > 0 ? entry.message.timestamp : undefined;
-		} else if (entry.type === "usage" && entry.kind === "cache_warm" && refreshedAt !== undefined) {
+		} else if (entry.type === "usage" && entry.kind === "cache_warm" && refreshedAt !== undefined &&
+			entry.provider === model.provider && entry.model === model.id && entry.usage.cacheRead + entry.usage.cacheWrite > 0) {
 			refreshedAt = Math.max(refreshedAt, Date.parse(entry.timestamp));
 		}
 	}
