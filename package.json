@@ -1,23 +1,37 @@
 {
   "name": "pi-cached-compaction",
-  "version": "0.1.1-fork.1",
+  "version": "0.2.0-fork.1",
   "description": "Pi compaction that reads the conversation's prompt cache instead of paying full input price",
   "type": "module",
-  "keywords": ["pi-package", "pi", "coding-agent", "compaction", "prompt-cache", "extension"],
+  "keywords": [
+    "pi-package",
+    "pi",
+    "coding-agent",
+    "compaction",
+    "prompt-cache",
+    "extension"
+  ],
   "author": "Nico Bailon",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/austinm911/pi-cached-compaction.git"
   },
-  "files": ["*.ts", "README.md", "CHANGELOG.md", "docs/"],
+  "files": [
+    "*.ts",
+    "README.md",
+    "CHANGELOG.md",
+    "docs/"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "test:integration": "node --experimental-strip-types tests/recovery.integration.mjs"
   },
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./index.ts"
+    ]
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": ">=0.87.0",

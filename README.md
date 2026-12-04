@@ -29,12 +29,6 @@ The provider reads nearly all of it from the cache at about a tenth of the input
 
 ## vs Pi's compaction
 
-- **Reads the cache.** About 99% of the summary request comes from the cache at normal compaction sizes.
-- **Sees all the tool output, at the cache price.** Pi's compaction shows the model the first 2,000 characters of each tool result. This one shows all of it, and since that output is already in the cache, including it costs no more than the rest of the session.
-- **Compares itself with Pi's.** Each compaction gets a card showing its cost next to what Pi's compaction would have cost for the same messages.
-- **Compacts before the cache expires.** If you step away, it compacts from the warm cache, so your next message doesn't pay to write the whole session again.
-- **Falls back cleanly.** It checks that the request repeats your last one byte for byte up to the new part. When it can't prove that, Pi's own compaction runs as usual. (Claude through pi-claude-bridge is checked by the bridge instead; see [Providers](#providers).)
-
 | | Pi's compaction | pi-cached-compaction |
 |---|---|---|
 | What it sends | the older messages as text, under its own system prompt | your conversation as it is, plus one instruction |
@@ -44,6 +38,8 @@ The provider reads nearly all of it from the cache at about a tenth of the input
 | After a long break | your next message rewrites the whole expired cache | it compacts just before the cache expires, so there's much less to rewrite |
 | Cache lifetime | Pi's default (5 minutes on Anthropic) | 1 hour in interactive sessions, which Anthropic bills at 2× per write instead of 1.25× ([why](#compacting-before-the-cache-expires)) |
 | What you see | the summary | the summary, a card comparing the cost with Pi's compaction, and a cache countdown in the footer |
+
+Before sending, the extension checks that the request repeats your last one byte for byte up to the new part. When it can't prove that, Pi's own compaction runs as usual. (Claude through pi-claude-bridge is checked by the bridge instead; see [Providers](#providers).)
 
 ## Install
 
@@ -75,7 +71,7 @@ For development, run `npm test`, `npm run typecheck`, and `npm run test:integrat
 
 ![The expanded card: "13:48:54 /compact: Pi's compaction, request field "reasoning" differs. cache: lifetime 30 min (OpenAI's minimum), 30 min left. last request: 4 s ago, 20 messages, 2k prompt tokens, 1 new since. request: thinking low, shared 12h prefix. last request had: {"effort":"high","summary":"auto"}. summary request had: {"effort":"low","summary":"auto"}. 13:48:59 Pi's compaction saved: 0% of 923 from cache, 384 out, $0.0003, summary 1243 chars. log: ~/.pi/agent/cached-compaction.jsonl"](media/card-fallback.png)
 
-**The countdown** in the footer shows how long the cache has left. Sending a message restarts it, and it goes `⏱ 59m … ⏱ 2m … ⏱ 0:25` (in the warning color for the last 30 seconds), then `cache cold`. In powerline-footer it shows in the `extension_statuses` segment. The lifetime comes from the cache tier the provider reports writing (Anthropic and pi-claude-bridge report it), else the model's declared lifetime, else OpenAI's 30-minute minimum for GPT-5.6 and later. Models with none of those show no countdown.
+**The countdown** in the footer shows how long the cache has left. Sending a message restarts it, and it goes `⏱ 59m … ⏱ 2m … ⏱ 0:25` (in the warning color for the last 30 seconds), then `cache cold`. In powerline-footer it shows in the `extension_statuses` segment. The lifetime is the model's declared one, else the cache tier the provider reports writing (Anthropic and pi-claude-bridge report it), else OpenAI's 30-minute minimum for GPT-5.6 and later, else Kimi K3's 5-minute or 1-hour option. Models with none of those show no countdown.
 
 **`/cached-compaction`** shows the cache right now, whether the next compaction would take the cached path, and this session's log:
 
@@ -107,8 +103,8 @@ Add a `cachedCompaction` key to `~/.pi/agent/settings.json`. Project settings fi
 | Setting | Default | What it does |
 |---|---|---|
 | `compactBeforeExpiry` | `true` | compact 20 s before the cache expires, when idle |
-| `minContextTokens` | `50000` | the smallest context worth compacting before expiry |
-| `cacheRetention` | `"long"` | ask for the longer cache in interactive sessions (2× writes on Anthropic); `"short"` keeps Pi's default |
+| `minContextTokens` | `140000` | the smallest context worth compacting before expiry |
+| `cacheRetention` | `"long"` | ask for the longer cache in interactive sessions (2× writes on Anthropic and Kimi); `"short"` keeps Pi's default |
 
 ```json
 {
@@ -124,14 +120,14 @@ If you step away, the cache expires and your next message pays to write the whol
 
 - Pi is idle with nothing queued,
 - Pi's auto-compaction is on,
-- the context holds at least 50k tokens (`minContextTokens`),
+- the context holds at least 140k tokens (`minContextTokens`),
 - and the cached path is available.
 
 Otherwise it does nothing and the cache cools. Models without a [countdown](#what-youll-see) never compact before expiry.
 
 The threshold is in tokens rather than percent because rewriting an expired cache costs in proportion to its size, and on 1M-token models a percentage would almost never trigger.
 
-**The longer cache.** A 5-minute cache expires during most breaks, so in interactive sessions the extension asks for the longer one (`PI_CACHE_RETENTION=long`) unless you've set that variable yourself. That's 1 hour instead of 5 minutes on Anthropic, and a 12-hour shared system prompt on GPT-5.6 and later (see [Providers](#providers)). It isn't free on Anthropic: writing a 1-hour cache costs 2× the input price instead of 1.25×, though reads cost the same. Headless runs (`pi -p`, JSON mode, subagent processes) keep the short cache, since nobody pauses there. The choice is made once per session, because moving a cache up a tier means writing all of it again.
+**The longer cache.** A 5-minute cache expires during most breaks, so in interactive sessions the extension asks for the longer one (`PI_CACHE_RETENTION=long`) unless you've set that variable yourself. That's 1 hour instead of 5 minutes on Anthropic and Kimi K3, and a 12-hour shared system prompt on GPT-5.6 and later (see [Providers](#providers)). It isn't free: writing a 1-hour cache costs 2× the input price, instead of 1.25× on Anthropic and 1× on Kimi, though reads cost the same. Headless runs (`pi -p`, JSON mode, subagent processes) keep the short cache, since nobody pauses there. The choice is made once per session, because moving a cache up a tier means writing all of it again.
 
 ## Providers
 
@@ -142,6 +138,7 @@ The threshold is in tokens rather than percent because rewriting an expired cach
 | Claude on opencode-go | yes | yes, 1 hour | 1 hour instead of 5 minutes |
 | GPT-5.6+ on `openai` | yes, not tested live yet | yes, 30 minutes | 12-hour shared system prompt |
 | GPT-5.6+ on opencode-go | yes | after `/cached-compaction cache-flag` (below) | after `cache-flag` |
+| Kimi K3 on `moonshotai` and `moonshotai-cn` | yes, not tested live yet | yes, 5 minutes or 1 hour | 1 hour instead of 5 minutes |
 | Other Responses and Chat Completions APIs | yes | only with a declared lifetime (`modelOverrides.promptCache`) | the provider's own |
 | `openai-codex` (ChatGPT sign-in) | yes, not tested live yet | no, there's no documented lifetime | no |
 | Google and others | no, Pi's compaction runs | no | no |
@@ -158,6 +155,8 @@ Claude Code bills by subscription, so the bridge prices these models at $0. Here
 | Conversation | 30 minutes | 30 minutes (the countdown follows this) |
 
 The 12-hour write costs an extra 1.25× of that prefix once, and the second session in the project that day earns it back. With a full set of extensions the prefix is around 19k tokens. Pi prices every cache write at the 30-minute rate, so its cost display understates the 12-hour part.
+
+**Kimi K3 on Moonshot's API.** Kimi picks a cache lifetime of 5 minutes or 1 hour per request, and keeps a cache at the lifetime it was first written with. Pi doesn't send that option, so with the longer cache the extension adds it, and the countdown follows the lifetime it asked for. Pi's model catalog prices Kimi's cache writes at $0, so its cost display and the card leave them out. Kimi through opencode-go, OpenRouter, or Kimi For Coding keeps the host's own caching.
 
 **opencode-go.** Pi doesn't send OpenAI's cache options to opencode-go's GPT models, so they get no 12-hour prefix and no countdown until you turn the options on. Run `/cached-compaction cache-flag` and it adds them to `~/.pi/agent/models.json` for every opencode-go model that has them on `openai`, then switches the current session over. It rewrites the file as plain JSON, so if yours has comments it stops and you add this by hand:
 
