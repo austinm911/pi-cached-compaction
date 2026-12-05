@@ -23,6 +23,7 @@ import {
 } from "./cached-request.ts";
 import { autoCompactionEnabled, loadConfig } from "./config.ts";
 import { isT3Subagent } from "./t3-lineage.ts";
+import { runsUnderT3, T3_IDLE_UNLOAD_MS, unloadCompactAt } from "./t3-unload.ts";
 import { CHECKPOINT_TYPE, captureIdentity, identityMismatch, makeCheckpoint, restoreCheckpoint } from "./request-checkpoint.ts";
 import {
 	appendTrace,
@@ -120,6 +121,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	/** Whether T3 Code runs this session as a subagent; asked once, since a thread's lineage never changes. */
 	let subagent: boolean | undefined;
 	let ticker: ReturnType<typeof setInterval> | undefined;
+	/** When T3 Code's idle clock last started: it restarts when a run settles and when it opens Pi. */
+	let idleSince = Date.now();
 	let expiryCompaction = false;
 	let compactionTrigger: Trigger | undefined;
 	let decision: Extract<TraceRecord, { event: "compact" }> | undefined;
@@ -179,13 +182,16 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		stopTimer(ctx);
 	};
 
-	const compactBeforeExpiry = (ctx: ExtensionContext, remainingMs: number) => {
+	const compactBeforeExpiry = (ctx: ExtensionContext, remainingMs: number, t3UnloadInMs?: number) => {
 		if (!config.compactBeforeExpiry) return;
-		// A finished subagent is not resumed, so a summary written for its next turn would never be read.
-		if (subagent) return trace(ctx, { event: "expiry", action: "skip", reason: "this session is a T3 Code subagent", secondsLeft: Math.ceil(remainingMs / 1000) });
 		const secondsLeft = Math.ceil(remainingMs / 1000);
+		const t3UnloadInSeconds = t3UnloadInMs === undefined ? undefined : Math.max(0, Math.ceil(t3UnloadInMs / 1000));
+		// A finished subagent is not resumed, so a summary written for its next turn would never be read.
+		if (subagent) return trace(ctx, { event: "expiry", action: "skip", reason: "this session is a T3 Code subagent", secondsLeft, t3UnloadInSeconds });
 		const contextTokens = ctx.getContextUsage()?.tokens ?? undefined;
-		const skip = (reason: string) => trace(ctx, { event: "expiry", action: "skip", reason, secondsLeft, contextTokens });
+		const skip = (reason: string) => trace(ctx, { event: "expiry", action: "skip", reason, secondsLeft, contextTokens, t3UnloadInSeconds });
+		const minTokens = t3UnloadInSeconds === undefined ? config.minContextTokens : config.t3UnloadMinContextTokens;
+		const minLabel = t3UnloadInSeconds === undefined ? "minContextTokens" : "t3UnloadMinContextTokens";
 		let compactionOn: boolean;
 		try {
 			compactionOn = autoCompactionEnabled(ctx.isProjectTrusted() ? ctx.cwd : undefined);
@@ -195,16 +201,18 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		if (!compactionOn) return skip("automatic compaction is off in Pi's settings");
 		if (!ctx.isIdle() || ctx.hasPendingMessages()) return skip("Pi is busy or has queued messages");
 		if (contextTokens === undefined) return skip("the context size is unknown");
-		if (contextTokens < config.minContextTokens) {
-			return skip(`the context holds ${formatTokens(contextTokens)} tokens, under minContextTokens (${formatTokens(config.minContextTokens)})`);
+		if (contextTokens < minTokens) {
+			return skip(`the context holds ${formatTokens(contextTokens)} tokens, under ${minLabel} (${formatTokens(minTokens)})`);
 		}
 		const check = checkCachedPath(ctx.sessionManager.getBranch(), ctx.model);
 		if ("reason" in check) return skip(check.reason);
-		trace(ctx, { event: "expiry", action: "compact", secondsLeft, contextTokens });
+		trace(ctx, { event: "expiry", action: "compact", secondsLeft, contextTokens, t3UnloadInSeconds });
 		expiryCompaction = true;
 		stopTimer(ctx);
 		if (ctx.hasUI) {
-			ctx.ui.notify(`Prompt cache expires in ${secondsLeft}s with ${formatTokens(contextTokens)} tokens of context. Compacting now, while the cache is warm.`, "info");
+			ctx.ui.notify(t3UnloadInSeconds === undefined
+				? `Prompt cache expires in ${secondsLeft}s with ${formatTokens(contextTokens)} tokens of context. Compacting now, while the cache is warm.`
+				: `T3 Code stops this idle thread in ${t3UnloadInSeconds}s, before its cache expires. Compacting ${formatTokens(contextTokens)} tokens now, while the cache is warm.`, "info");
 		}
 		ctx.compact({
 			onComplete: () => {
@@ -227,6 +235,10 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		let shown: string | undefined;
 		let ticks = 0;
 		let attempted = !compactAtExpiry;
+		// Separate, so a process T3 kept alive past a skipped unload attempt still tries at expiry.
+		let t3Attempted = !compactAtExpiry;
+		// Only main T3 threads: subagents are skipped at the cache deadline anyway.
+		const t3Deadline = () => (runsUnderT3() && subagent === false ? unloadCompactAt(expiresAt, idleSince) : undefined);
 		const tick = () => {
 			if (++ticks % 15 === 0 || expiresAt - Date.now() <= EXPIRY_LEAD_MS) expiresAt = readExpiry() ?? expiresAt;
 			const remaining = expiresAt - Date.now();
@@ -238,9 +250,15 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			if (remaining <= 0) {
 				clearInterval(ticker);
 				ticker = undefined;
-			} else if (remaining <= EXPIRY_LEAD_MS && !attempted) {
+			} else if (!attempted && remaining <= EXPIRY_LEAD_MS) {
 				attempted = true;
 				compactBeforeExpiry(ctx, remaining);
+			} else if (!t3Attempted) {
+				const compactAt = t3Deadline();
+				if (compactAt !== undefined && Date.now() >= compactAt) {
+					t3Attempted = true;
+					compactBeforeExpiry(ctx, remaining, idleSince + T3_IDLE_UNLOAD_MS - Date.now());
+				}
 			}
 		};
 		ticker = setInterval(tick, 1000);
@@ -308,10 +326,14 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		// Providers read PI_CACHE_RETENTION on every request, so this runs before the session's first one.
 		applyRetention(config.cacheRetention === "long", ctx.hasUI && !subagent);
 		recover(ctx);
+		idleSince = Date.now();
 		startTimer(ctx);
 	});
 	pi.on("agent_start", (_event, ctx) => stopTimer(ctx));
-	pi.on("agent_settled", (_event, ctx) => startTimer(ctx));
+	pi.on("agent_settled", (_event, ctx) => {
+		idleSince = Date.now();
+		startTimer(ctx);
+	});
 	pi.on("session_compact", (event, ctx) => {
 		const entry = event.compactionEntry;
 		const result = trace(ctx, {
@@ -553,7 +575,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 					`pi-cached-compaction · ${model ? `${model.provider}/${model.id}` : "no model"}`,
 					`cache: ${cache}`,
 					`next compaction: ${next}`,
-					`before expiry: ${config.compactBeforeExpiry ? `on, from ${formatTokens(config.minContextTokens)} tokens of context` : "off"} · retention ${model?.api === BRIDGE_API ? "set by Claude Code" : (process.env.PI_CACHE_RETENTION ?? "short")}`,
+					`before expiry: ${config.compactBeforeExpiry ? `on, from ${formatTokens(config.minContextTokens)} tokens of context${runsUnderT3() && subagent === false ? `, or ${formatTokens(config.t3UnloadMinContextTokens)} before T3 Code stops an idle thread at ${T3_IDLE_UNLOAD_MS / 60_000} min` : ""}` : "off"} · retention ${model?.api === BRIDGE_API ? "set by Claude Code" : (process.env.PI_CACHE_RETENTION ?? "short")}`,
 					`log: ${TRACE_PATH_LABEL}`,
 					"",
 					...log,

@@ -4,6 +4,8 @@
 
 ## [0.2.0-fork.1] - 2026-12-04
 
+- In T3 Code main threads, compact at 28 minutes idle when the cache outlives T3's 30-minute unload of idle Pi threads and the context holds at least `t3UnloadMinContextTokens` (100k). Previously the 1-hour cache's timer never fired there.
+
 - Merge upstream v0.2.0 (Kimi K3 1-hour cache, 140k minContextTokens default) into the fork.
 
 ## [0.1.1-fork.1] - 2026-10-23

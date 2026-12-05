@@ -104,6 +104,7 @@ Add a `cachedCompaction` key to `~/.pi/agent/settings.json`. Project settings fi
 |---|---|---|
 | `compactBeforeExpiry` | `true` | compact 20 s before the cache expires, when idle |
 | `minContextTokens` | `140000` | the smallest context worth compacting before expiry |
+| `t3UnloadMinContextTokens` | `100000` | the smallest context worth compacting before T3 Code stops an idle thread ([T3 Code](#t3-code-stops-idle-threads-at-30-minutes)) |
 | `cacheRetention` | `"long"` | ask for the longer cache in interactive sessions (2× writes on Anthropic and Kimi); `"short"` keeps Pi's default |
 
 ```json
@@ -126,6 +127,12 @@ If you step away, the cache expires and your next message pays to write the whol
 Otherwise it does nothing and the cache cools. Models without a [countdown](#what-youll-see) never compact before expiry.
 
 The threshold is in tokens rather than percent because rewriting an expired cache costs in proportion to its size, and on 1M-token models a percentage would almost never trigger.
+
+### T3 Code stops idle threads at 30 minutes
+
+T3 Code stops an idle Pi thread's process 30 minutes after its last run ends, so a timer set for 20 seconds before a 1-hour cache expires never fires. Opening or reading the thread doesn't reset that clock. Only a new run or Pi activity does, and T3 keeps the process longer only while Pi has background work such as an async subagent.
+
+So in a T3 Code main thread whose cache outlives that 30 minutes (Anthropic's 1-hour cache), the extension compacts at 28 minutes idle instead, when the context holds at least 100k tokens (`t3UnloadMinContextTokens`). That leaves two minutes for the summary request, because T3 gives Pi one second to exit. Subagents and caches that expire before T3's unload, such as GPT's 30 minutes, keep the usual timer. If T3 keeps the process past a skipped attempt, the usual timer still runs at expiry. [pingdotgg/t3code#49036](https://github.com/pingdotgg/t3code/issues/49036) asks T3 to keep the process until the cache expires.
 
 **The longer cache.** A 5-minute cache expires during most breaks, so in interactive sessions the extension asks for the longer one (`PI_CACHE_RETENTION=long`) unless you've set that variable yourself. That's 1 hour instead of 5 minutes on Anthropic and Kimi K3, and a 12-hour shared system prompt on GPT-5.6 and later (see [Providers](#providers)). It isn't free: writing a 1-hour cache costs 2× the input price, instead of 1.25× on Anthropic and 1× on Kimi, though reads cost the same. Headless runs (`pi -p`, JSON mode, subagent processes) keep the short cache, since nobody pauses there. The choice is made once per session, because moving a cache up a tier means writing all of it again.
 

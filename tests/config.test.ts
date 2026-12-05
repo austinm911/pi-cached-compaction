@@ -12,6 +12,9 @@ test("settings: compacting before expiry is on by default, a byte-order mark is 
 	process.env.PI_CODING_AGENT_DIR = dir;
 	try {
 		assert.equal(loadConfig().compactBeforeExpiry, true);
+		assert.equal(loadConfig().t3UnloadMinContextTokens, 100_000);
+		writeFileSync(settings, JSON.stringify({ cachedCompaction: { t3UnloadMinContextTokens: 1.5 } }));
+		assert.throws(loadConfig, /t3UnloadMinContextTokens/);
 		writeFileSync(settings, String.fromCharCode(0xfeff) + JSON.stringify({ cachedCompaction: { compactBeforeExpiry: false }, compaction: { enabled: false } }));
 		assert.equal(loadConfig().compactBeforeExpiry, false);
 		assert.equal(autoCompactionEnabled(undefined), false);

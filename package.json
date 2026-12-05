@@ -26,7 +26,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
-    "test:integration": "node --experimental-strip-types tests/recovery.integration.mjs"
+    "test:integration": "node --experimental-strip-types tests/recovery.integration.mjs && node --experimental-strip-types tests/t3-unload.integration.mjs main && node --experimental-strip-types tests/t3-unload.integration.mjs subagent"
   },
   "pi": {
     "extensions": [

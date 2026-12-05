@@ -57,6 +57,8 @@ export interface ExpiryTrace {
 	reason?: string;
 	secondsLeft: number;
 	contextTokens?: number;
+	/** Set when the timer fired because T3 Code is about to stop the idle Pi process, not because the cache expires. */
+	t3UnloadInSeconds?: number;
 }
 
 export type TraceEvent = CompactTrace | ResultTrace | FailedTrace | ExpiryTrace;
@@ -161,10 +163,14 @@ export function describeTrace(record: TraceRecord): string {
 				: `${time}   saved, ${formatTokens(record.tokensBefore)} tokens summarized`;
 		case "failed":
 			return `${time} ${TRIGGER_LABELS[record.trigger]}: ${record.aborted ? "aborted" : (record.error ?? "failed")}`;
-		case "expiry":
+		case "expiry": {
+			const when = record.t3UnloadInSeconds === undefined
+				? `cache expires in ${record.secondsLeft}s`
+				: `T3 Code stops Pi in ${record.t3UnloadInSeconds}s, cache has ${formatDuration(record.secondsLeft * 1000)} left`;
 			return record.action === "compact"
-				? `${time} cache expires in ${record.secondsLeft}s: compacting ${formatTokens(record.contextTokens ?? 0)} tokens`
-				: `${time} cache expires in ${record.secondsLeft}s: not compacting, ${record.reason}`;
+				? `${time} ${when}: compacting ${formatTokens(record.contextTokens ?? 0)} tokens`
+				: `${time} ${when}: not compacting, ${record.reason}`;
+		}
 	}
 }
 

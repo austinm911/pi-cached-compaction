@@ -7,9 +7,13 @@ export interface CachedCompactionConfig {
 	cacheRetention: "short" | "long";
 	compactBeforeExpiry: boolean;
 	minContextTokens: number;
+	/** The smallest context worth compacting before T3 Code stops an idle Pi thread whose cache outlives it. */
+	t3UnloadMinContextTokens: number;
 }
 
-const DEFAULTS: CachedCompactionConfig = { cacheRetention: "long", compactBeforeExpiry: true, minContextTokens: 140_000 };
+const DEFAULTS: CachedCompactionConfig = { cacheRetention: "long", compactBeforeExpiry: true, minContextTokens: 140_000, t3UnloadMinContextTokens: 100_000 };
+
+const isTokenCount = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
 
 const settingsPath = () => join(getAgentDir(), "settings.json");
 
@@ -26,13 +30,19 @@ export function loadConfig(): CachedCompactionConfig {
 	if (!isPlainObject(raw)) throw new Error(`cachedCompaction in ${path} must be an object`);
 	const unknown = Object.keys(raw).filter((key) => !(key in DEFAULTS));
 	if (unknown.length > 0) throw new Error(`cachedCompaction in ${path} has unknown keys: ${unknown.join(", ")}`);
-	const { cacheRetention = DEFAULTS.cacheRetention, compactBeforeExpiry = DEFAULTS.compactBeforeExpiry, minContextTokens = DEFAULTS.minContextTokens } = raw;
+	const {
+		cacheRetention = DEFAULTS.cacheRetention,
+		compactBeforeExpiry = DEFAULTS.compactBeforeExpiry,
+		minContextTokens = DEFAULTS.minContextTokens,
+		t3UnloadMinContextTokens = DEFAULTS.t3UnloadMinContextTokens,
+	} = raw;
 	if (cacheRetention !== "short" && cacheRetention !== "long") throw new Error(`cachedCompaction.cacheRetention in ${path} must be "short" or "long"`);
 	if (typeof compactBeforeExpiry !== "boolean") throw new Error(`cachedCompaction.compactBeforeExpiry in ${path} must be true or false`);
-	if (typeof minContextTokens !== "number" || !Number.isInteger(minContextTokens) || minContextTokens < 0) {
-		throw new Error(`cachedCompaction.minContextTokens in ${path} must be a whole number of tokens`);
+	if (!isTokenCount(minContextTokens)) throw new Error(`cachedCompaction.minContextTokens in ${path} must be a whole number of tokens`);
+	if (!isTokenCount(t3UnloadMinContextTokens)) {
+		throw new Error(`cachedCompaction.t3UnloadMinContextTokens in ${path} must be a whole number of tokens`);
 	}
-	return { cacheRetention, compactBeforeExpiry, minContextTokens };
+	return { cacheRetention, compactBeforeExpiry, minContextTokens, t3UnloadMinContextTokens };
 }
 
 export function autoCompactionEnabled(trustedProjectDir: string | undefined): boolean {
