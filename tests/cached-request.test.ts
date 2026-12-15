@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { checkpointSummary, keptStart, projectSystemPrompt, summaryPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "../cached-request.ts";
+import { checkpointSummary, keptStart, projectSystemPrompt, summaryPayload, trailingMessages, withKimiLongCache, withoutHiddenDeclarations, withSharedPrefixCache } from "../cached-request.ts";
 
 const user = (text: string, timestamp: number) => ({ role: "user", content: text, timestamp }) as AgentMessage;
 const entry = (id: string, message: AgentMessage) => ({ type: "message", id, parentId: null, timestamp: "", message }) as SessionEntry;
@@ -196,4 +196,22 @@ test("a later system update does not turn an ordinary captured prompt into a for
 test("a system prompt that renders the same as the transcript leaves the messages as they are", () => {
 	const transcript = [{ role: "system", content: "base prompt", timestamp: 1 } as AgentMessage, user("hi", 2)];
 	assert.equal(projectSystemPrompt(transcript, "base prompt"), transcript);
+});
+
+test("declarations Pi hides from requests are left out of the summary request's transcript, before the forced prompt takes the current tools", () => {
+	const tool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } });
+	const base = { role: "system", content: "base prompt", toolsAdded: [tool("read"), tool("preview_dialog")], timestamp: 1 } as AgentMessage;
+	const onlyHidden = { role: "system", content: "", toolsAdded: [tool("preview_open")], toolsRemoved: [{ name: "preview_dialog" }], timestamp: 3 } as AgentMessage;
+	const transcript = [base, user("hi", 2), onlyHidden, user("again", 4)];
+	const hidden = new Set(["preview_dialog", "preview_open"]);
+	assert.deepEqual(withoutHiddenDeclarations(transcript, hidden), [
+		{ role: "system", content: "base prompt", toolsAdded: [tool("read")], timestamp: 1 },
+		user("hi", 2),
+		{ role: "system", content: "", timestamp: 3 },
+		user("again", 4),
+	]);
+	assert.equal(withoutHiddenDeclarations(transcript, new Set()), transcript);
+	assert.deepEqual(projectSystemPrompt(withoutHiddenDeclarations(transcript, hidden), "forced prompt")[0], {
+		role: "system", content: "forced prompt", toolsAdded: [tool("read")], timestamp: 1,
+	});
 });

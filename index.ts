@@ -17,6 +17,7 @@ import {
 	summaryPayload,
 	trailingMessages,
 	withKimiLongCache,
+	withoutHiddenDeclarations,
 	withSharedPrefixCache,
 	type CachedPrefix,
 	type PrefixMismatch,
@@ -52,6 +53,8 @@ interface RequestCandidate {
 	at: number;
 	/** The system prompt the provider saw. Pi resets a before_agent_start replacement when the run settles, so it is read while the request is in flight. */
 	systemPrompt: string;
+	/** Active tools whose declarations Pi left out of the request. The transcript still declares them. */
+	hiddenTools: string[];
 }
 
 interface CapturedRequest extends RequestCandidate {
@@ -108,6 +111,9 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	const config = loadConfig();
 
 	let pendingTranscript: { messages: AgentMessage[]; inputEntryId: string | null } | undefined;
+	// Pi sets this object's hiddenTools after before_agent_start returns, so it is read at capture, not here.
+	let runPromptOptions: { readonly hiddenTools: readonly string[] } | undefined;
+	const hiddenTools = () => [...(runPromptOptions?.hiddenTools ?? [])];
 	let candidate: RequestCandidate | undefined;
 	let captured: CapturedRequest | undefined;
 	let missingCapture = "no successful request captured since startup";
@@ -268,6 +274,9 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	// context_with_system fires only for main-agent LLM calls, right before their payload.
 	// Cache-warming replays and other extensions' one-off calls send a payload without it.
+	pi.on("before_agent_start", (event) => {
+		runPromptOptions = event.systemPromptOptions;
+	});
 	pi.on("context_with_system", (event, ctx) => {
 		pendingTranscript = { messages: structuredClone(event.messages), inputEntryId: ctx.sessionManager.getLeafId() };
 	});
@@ -282,7 +291,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			const key = messageArrayKey(payload);
 			candidate = key ? { transcript: transcript.messages, inputEntryId: transcript.inputEntryId,
 				prefix: { payload: structuredClone(payload), key }, model: ctx.model, at: Date.now(), systemPrompt: ctx.getSystemPrompt(),
-				identity: captureIdentity(ctx.model, pi.getThinkingLevel(), retention()) } : undefined;
+				hiddenTools: hiddenTools(), identity: captureIdentity(ctx.model, pi.getThinkingLevel(), retention()) } : undefined;
 		}
 		return payload === event.payload ? undefined : payload;
 	});
@@ -292,7 +301,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		// The bridge never sends a payload, so its request is captured once its reply starts.
 		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) candidate = {
 			transcript: transcript.messages, inputEntryId: transcript.inputEntryId, model: ctx.model, at: Date.now(), systemPrompt: ctx.getSystemPrompt(),
-			identity: captureIdentity(ctx.model, pi.getThinkingLevel(), retention()),
+			hiddenTools: hiddenTools(), identity: captureIdentity(ctx.model, pi.getThinkingLevel(), retention()),
 		};
 	});
 	pi.on("turn_end", (event, ctx) => {
@@ -315,7 +324,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		if (request.prefix && "payload" in request.prefix) {
 			pi.appendEntry(CHECKPOINT_TYPE, makeCheckpoint({ entries, inputEntryId: request.inputEntryId,
 				responseEntryId: event.messageEntryId, sessionId: ctx.sessionManager.getSessionId(),
-				transcript: request.transcript, systemPrompt: request.systemPrompt, payload: request.prefix.payload,
+				transcript: request.transcript, systemPrompt: request.systemPrompt, hiddenTools: request.hiddenTools, payload: request.prefix.payload,
 				model: request.model, identity: request.identity, at: request.at, cache }));
 		}
 	});
@@ -425,7 +434,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		};
 
 		// The summary must stop where the kept messages start; without text to point at, it would cover them too.
-		const conversation = projectSystemPrompt([...request.transcript, ...trailing], request.systemPrompt, request.transcript);
+		const declared = withoutHiddenDeclarations([...request.transcript, ...trailing], new Set(request.hiddenTools));
+		const conversation = projectSystemPrompt(declared, request.systemPrompt, request.transcript);
 		const kept = keptStart(event.branchEntries, preparation.firstKeptEntryId, conversation);
 		if (!kept) return fallBack("no kept message in the request has text to mark where the summary ends");
 		const instruction: AgentMessage = {

@@ -41,6 +41,22 @@ export function projectSystemPrompt(messages: AgentMessage[], prompt: string | u
 	return [head, ...messages.filter((message) => message.role !== "system")];
 }
 
+/**
+ * The messages with the declarations a prepareLoadout hook hides (codemode's `only` mode) left out, as Pi leaves
+ * them out of every request in agent.transformContext, after context_with_system captured the transcript and
+ * before the forced prompt projection (AgentSession._installHiddenDeclarationsProjection).
+ */
+export function withoutHiddenDeclarations(messages: AgentMessage[], hidden: ReadonlySet<string>): AgentMessage[] {
+	if (hidden.size === 0) return messages;
+	return messages.map((message) => {
+		if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
+		const { toolsAdded, toolsRemoved, ...rest } = message;
+		const added = toolsAdded?.filter((tool) => !hidden.has(tool.name)) ?? [];
+		const removed = toolsRemoved?.filter((tool) => !hidden.has(tool.name)) ?? [];
+		return { ...rest, ...(added.length > 0 ? { toolsAdded: added } : {}), ...(removed.length > 0 ? { toolsRemoved: removed } : {}) };
+	});
+}
+
 /** The captured provider payload whose cache entry a summary request extends, and the field that holds its messages. */
 export interface PrefixDigest {
 	fields: Record<string, string>;

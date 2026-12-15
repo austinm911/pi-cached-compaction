@@ -6,6 +6,8 @@ import { join } from 'node:path';
 
 // A real Pi SDK session under a stub T3 MCP endpoint. The clock is moved 28.5 minutes past the
 // run's end; the extension must compact from the warm 1-hour cache before T3's 30-minute unload.
+// `hidden` adds a tool whose prepareLoadout hides another's declaration, as codemode's `only` mode does
+// under T3: the transcript declares the hidden tool, but Pi's requests leave it out.
 const dir = mkdtempSync(join(tmpdir(), 'cached-compaction-t3-unload-'));
 const relationship = process.argv[2] ?? 'main';
 const mcp = createServer(async (req, res) => {
@@ -30,10 +32,19 @@ writeFileSync(join(process.env.PI_CODING_AGENT_DIR, 'settings.json'), JSON.strin
 const { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } = await import('@earendil-works/pi-coding-agent');
 const { streamSimple } = await import('@earendil-works/pi-ai/compat');
 const { default: extension } = await import('../index.ts');
+const { Type } = await import('@earendil-works/pi-ai');
+const tool = (name, rest = {}) => ({ name, label: name, description: `The ${name} fixture tool.`, parameters: Type.Object({}),
+  execute: async () => ({ content: [{ type: 'text', text: name }], details: {} }), ...rest });
+const hiding = pi => {
+  pi.registerTool(tool('preview_dialog'));
+  pi.registerTool(tool('scripts', { prepareLoadout: () => ({ hiddenDeclarations: ['preview_dialog'] }) }));
+};
 const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-store.json'), refreshOnCreate: false });
 let sends = 0;
-const fixtureStream = (model, context, options) => streamSimple(model, context, { ...options, apiKey: 'offline-fixture', fetch: async () => {
+const declared = [];
+const fixtureStream = (model, context, options) => streamSimple(model, context, { ...options, apiKey: 'offline-fixture', fetch: async (_url, init) => {
   sends++;
+  declared.push(JSON.parse(init.body).tools?.map(entry => entry.name));
   const text = sends > 3 ? '## Goal\nContinue the offline fixture.\n## Progress\nThe earlier fixture turns completed.' : 'Fixture response. '.repeat(40);
   const data = [
     { type: 'message_start', message: { id: `fixture-${sends}`, type: 'message', role: 'assistant', model: model.id, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 4000, cache_creation_input_tokens: 1000, cache_creation: { ephemeral_1h_input_tokens: 1000, ephemeral_5m_input_tokens: 0 } } } },
@@ -49,10 +60,10 @@ runtime.registerProvider('fixture', { api: 'anthropic-messages', baseUrl: 'https
   models: [{ id: 'fixture-model', name: 'Fixture', reasoning: true, input: ['text'], cost: { input: 1, output: 1, cacheRead: 0.1, cacheWrite: 1 }, contextWindow: 100000, maxTokens: 4096, promptCache: { short: 300, long: 3600 }, compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true } }] });
 const model = runtime.getModel('fixture', 'fixture-model');
 const settingsManager = SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: 1024, keepRecentTokens: 150 }, retry: { enabled: false } });
-const resourceLoader = new DefaultResourceLoader({ cwd: dir, agentDir: process.env.PI_CODING_AGENT_DIR, settingsManager, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: 'You are an offline integration fixture.', extensionFactories: [extension] });
+const resourceLoader = new DefaultResourceLoader({ cwd: dir, agentDir: process.env.PI_CODING_AGENT_DIR, settingsManager, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: 'You are an offline integration fixture.', extensionFactories: relationship === 'hidden' ? [hiding, extension] : [extension] });
 await resourceLoader.reload();
 const sessionManager = SessionManager.create(dir, join(dir, 'sessions'));
-const { session } = await createAgentSession({ cwd: dir, agentDir: process.env.PI_CODING_AGENT_DIR, modelRuntime: runtime, model, thinkingLevel: 'off', settingsManager, sessionManager, resourceLoader, tools: [] });
+const { session } = await createAgentSession({ cwd: dir, agentDir: process.env.PI_CODING_AGENT_DIR, modelRuntime: runtime, model, thinkingLevel: 'off', settingsManager, sessionManager, resourceLoader, tools: relationship === 'hidden' ? ['scripts', 'preview_dialog'] : [] });
 const errors = [];
 session.subscribe(event => { if (event.type === 'extension_error') errors.push(event); });
 await session.bindExtensions({});
@@ -84,7 +95,11 @@ try {
     assert.equal(compact?.outcome, 'cached', JSON.stringify(compact));
     assert.equal(sends, 4, 'one cached summary request after the three turns');
     assert.ok(traces().some(entry => entry.event === 'result'));
-    console.log(`main: compacted from the warm cache ${expiry.t3UnloadInSeconds}s before T3's unload, ${Math.round(expiry.secondsLeft / 60)} min of cache left`);
+    if (relationship === 'hidden') {
+      assert.ok(session.getActiveToolNames().includes('preview_dialog'), 'the hidden tool stays active');
+      assert.ok(declared.length > 0 && declared.every(names => names?.includes('scripts') && !names.includes('preview_dialog')), JSON.stringify(declared));
+    }
+    console.log(`${relationship}: compacted from the warm cache ${expiry.t3UnloadInSeconds}s before T3's unload, ${Math.round(expiry.secondsLeft / 60)} min of cache left`);
   }
   assert.deepEqual(errors, []);
 } finally {

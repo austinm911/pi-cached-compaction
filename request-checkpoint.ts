@@ -37,7 +37,7 @@ function promptPatch(before: string, after: string) {
 
 export function makeCheckpoint(input: {
 	entries: SessionEntry[]; inputEntryId: string | null; responseEntryId: string; sessionId: string;
-	transcript: AgentMessage[]; systemPrompt: string; payload: Payload; model: Model<Api>;
+	transcript: AgentMessage[]; systemPrompt: string; hiddenTools: string[]; payload: Payload; model: Model<Api>;
 	identity: ReturnType<typeof captureIdentity>; at: number; cache: CacheState;
 }) {
 	const unavailable = (reason: string) => ({ state: "unavailable" as const, reason });
@@ -57,13 +57,17 @@ export function makeCheckpoint(input: {
 		...input.identity,
 		at: input.at, expiresAt: input.cache.expiresAt, lifetime: input.cache.lifetime,
 		transcriptHash: hashValue(canonical), promptPatch: promptPatch(transcriptPrompt(canonical), input.systemPrompt),
-		key, digest,
+		hiddenTools: input.hiddenTools, key, digest,
 		...(typeof input.payload.service_tier === "string" ? { serviceTier: input.payload.service_tier } : {}),
 	};
 }
 
 function nonnegativeInteger(value: unknown): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
 function parseDigest(value: unknown): PrefixDigest | undefined {
@@ -87,13 +91,16 @@ function parseCheckpoint(value: unknown) {
 		!isPlainObject(value.lifetime) || !nonnegativeInteger(value.lifetime.ms) || typeof value.lifetime.source !== "string" ||
 		!isPlainObject(value.promptPatch) || !nonnegativeInteger(value.promptPatch.start) || !nonnegativeInteger(value.promptPatch.remove) || typeof value.promptPatch.insert !== "string" ||
 		(value.serviceTier !== undefined && typeof value.serviceTier !== "string")) return undefined;
+	// Checkpoints written before hidden declarations were tracked have none.
+	const hiddenTools = value.hiddenTools ?? [];
+	if (!isStringArray(hiddenTools)) return undefined;
 	const digest = parseDigest(value.digest);
 	if (!digest) return undefined;
 	return {
 		state: "ready" as const, sessionId: value.sessionId, inputEntryId: value.inputEntryId, responseEntryId: value.responseEntryId,
 		modelIdentity: value.modelIdentity, thinking: value.thinking, retention: value.retention, at: value.at,
 		expiresAt: value.expiresAt, lifetime: { ms: value.lifetime.ms, source: value.lifetime.source },
-		transcriptHash: value.transcriptHash, key: value.key, digest, serviceTier: value.serviceTier,
+		transcriptHash: value.transcriptHash, key: value.key, digest, serviceTier: value.serviceTier, hiddenTools,
 		promptPatch: { start: value.promptPatch.start, remove: value.promptPatch.remove, insert: value.promptPatch.insert },
 	};
 }
@@ -125,7 +132,7 @@ export function restoreCheckpoint(input: {
 	return {
 		request: {
 			transcript, systemPrompt: prompt.slice(0, patch.start) + patch.insert + prompt.slice(patch.start + patch.remove),
-			model, at: saved.at, inputEntryId: saved.inputEntryId, responseEntryId: saved.responseEntryId,
+			hiddenTools: saved.hiddenTools, model, at: saved.at, inputEntryId: saved.inputEntryId, responseEntryId: saved.responseEntryId,
 			identity: { modelIdentity: saved.modelIdentity, thinking: saved.thinking, retention: saved.retention },
 			prefix: { key: saved.key, digest: saved.digest, ...(saved.serviceTier === undefined ? {} : { serviceTier: saved.serviceTier }) },
 			cache: { cached: true, replied: true, lifetime: saved.lifetime, expiresAt: saved.expiresAt },

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Leave the tools a `prepareLoadout` hook hides (codemode's `only` mode, as under T3 Code) out of the summary request, as Pi leaves them out of every request. Their declarations made the rebuilt `tools` differ from the cached request, so before-expiry compactions were cancelled and `/compact` fell back to Pi's uncached compaction. Checkpoints keep the hidden set for recovery.
+
 ## [0.2.0-fork.1] - 2026-12-04
 
 - In T3 Code main threads, compact at 28 minutes idle when the cache outlives T3's 30-minute unload of idle Pi threads and the context holds at least `t3UnloadMinContextTokens` (100k). Previously the 1-hour cache's timer never fired there.

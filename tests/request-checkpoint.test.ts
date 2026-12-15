@@ -53,7 +53,7 @@ function captureInput(overrides: Partial<Parameters<typeof makeCheckpoint>[0]> =
 	assert.ok(current);
 	return {
 		entries, transcript, inputEntryId: "u", responseEntryId: "a", sessionId: "session-test",
-		systemPrompt: getSystemMessageText(current), payload, model, identity: captureIdentity(model, "off", "long"),
+		systemPrompt: getSystemMessageText(current), hiddenTools: [], payload, model, identity: captureIdentity(model, "off", "long"),
 		at: now, cache: cacheState(model, entries), ...overrides,
 	} satisfies Parameters<typeof makeCheckpoint>[0];
 }
@@ -125,6 +125,14 @@ for (const [name, changed] of Object.entries({
 		assert.ok("reason" in summaryPayload(changed, request.prefix, undefined, neutral));
 	});
 }
+
+test("a checkpoint restores the tools Pi hid from the request, and one written before they were tracked restores none", () => {
+	const f = fixture({ hiddenTools: ["lookup"] });
+	assert.deepEqual(restoredRequest(f.restore).hiddenTools, ["lookup"]);
+	const { hiddenTools: _, ...older } = f.data;
+	assert.deepEqual(restoredRequest({ ...f.restore, entries: [...f.input.entries, checkpointEntry(older)] }).hiddenTools, []);
+	assertRejected({ ...f.restore, entries: [...f.input.entries, checkpointEntry({ ...f.data, hiddenTools: [1] })] });
+});
 
 test("a changed tool definition is rejected even when the tool name stays the same", () => {
 	const tools = [{ name: "lookup", description: "Look up a value.", input_schema: { type: "object" } }];
