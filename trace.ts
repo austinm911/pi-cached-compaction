@@ -111,6 +111,26 @@ function formatCost(cost: number): string {
 	return `$${Number(cost.toPrecision(2))}`;
 }
 
+/** What a before-expiry compaction tells the user about how it ended: from the warm cache, or why not. */
+export function expiryOutcome(record: CompactTrace): { message: string; type: "info" | "warning" } | undefined {
+	if (record.outcome === "cached") {
+		if (!record.response) return undefined;
+		const { usage, seconds } = record.response;
+		const prompt = usage.input + usage.cacheRead + usage.cacheWrite;
+		const pct = prompt > 0 ? Math.floor((100 * usage.cacheRead) / prompt) : 0;
+		const cost = usage.cost > 0 ? `, ${formatCost(usage.cost)}` : "";
+		return {
+			message: `Compacted ${formatTokens(record.tokensBefore)} tokens from the warm cache in ${Math.round(seconds)}s, ${pct}% read from cache${cost}.`,
+			type: "info",
+		};
+	}
+	if (!record.reason) return undefined;
+	return {
+		message: `Couldn't compact from the warm cache: ${record.reason}. This thread will compact the normal way when you return.`,
+		type: "warning",
+	};
+}
+
 export function comparison(record: CompactTrace): { text: string; ratio: number } | undefined {
 	const { piEstimate, response } = record;
 	if (record.outcome !== "cached" || !piEstimate || !response) return undefined;

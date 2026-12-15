@@ -73,7 +73,7 @@ const errors = [];
 session.subscribe(event => { if (event.type === 'extension_error') errors.push(event); });
 const notices = [];
 // Pi copies the UI context's own methods, so each one the extension calls is listed; notify records what the user sees.
-const uiContext = { notify: (message) => notices.push(message), setStatus: () => {}, theme: { fg: (_color, text) => text } };
+const uiContext = { notify: (message, type) => notices.push(`${type}: ${message}`), setStatus: () => {}, theme: { fg: (_color, text) => text } };
 await session.bindExtensions({ uiContext, onError: error => errors.push(error) });
 const tracePath = join(process.env.PI_CODING_AGENT_DIR, 'cached-compaction.jsonl');
 const traces = () => existsSync(tracePath) ? readFileSync(tracePath, 'utf8').trim().split('\n').map(JSON.parse) : [];
@@ -95,8 +95,9 @@ try {
     const compact = traces().find(entry => entry.event === 'compact');
     assert.equal(compact?.outcome, 'cancelled', JSON.stringify(compact));
     assert.equal(sends, 3, 'the refused summary request was never sent');
-    assert.deepEqual(notices, [], 'a compaction that never started is not announced');
-    console.log(`stale: cancelled before sending (${compact.reason}), no notice`);
+    assert.equal(notices.length, 1, JSON.stringify(notices));
+    assert.match(notices[0], /^warning: Couldn't compact from the warm cache: message 0 differs\. /, 'a refused compaction says why, and never that it is compacting');
+    console.log(`stale: cancelled before sending, notice: ${notices[0]}`);
   } else if (relationship === 'subagent') {
     assert.equal(expiry, undefined, 'a subagent must not compact at the T3 deadline');
     console.log('subagent: no compaction at the T3 unload deadline');
@@ -109,11 +110,14 @@ try {
     assert.equal(compact?.outcome, 'cached', JSON.stringify(compact));
     assert.equal(sends, 4, 'one cached summary request after the three turns');
     assert.ok(traces().some(entry => entry.event === 'result'));
-    assert.equal(notices.filter(notice => notice.includes('Compacting')).length, 1, JSON.stringify(notices));
+    assert.equal(notices.length, 2, JSON.stringify(notices));
+    assert.match(notices[0], /^info: T3 Code stops this idle thread in \d+s, before its cache expires\. Compacting 5k tokens now/);
+    assert.match(notices[1], /^info: Compacted 5k tokens from the warm cache in \d+s, \d+% read from cache, \$[\d.]+\.$/);
     if (relationship === 'hidden') {
       assert.ok(session.getActiveToolNames().includes('preview_dialog'), 'the hidden tool stays active');
       assert.ok(declared.length > 0 && declared.every(names => names?.includes('scripts') && !names.includes('preview_dialog')), JSON.stringify(declared));
     }
+    console.log(`${relationship}: ${notices[1]}`);
     console.log(`${relationship}: compacted from the warm cache ${expiry.t3UnloadInSeconds}s before T3's unload, ${Math.round(expiry.secondsLeft / 60)} min of cache left`);
   }
   assert.deepEqual(errors, []);

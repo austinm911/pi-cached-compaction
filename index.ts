@@ -30,6 +30,7 @@ import {
 	appendTrace,
 	comparison,
 	describeTrace,
+	expiryOutcome,
 	formatDuration,
 	formatRemaining,
 	formatTokens,
@@ -132,6 +133,10 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	let expiryCompaction = false;
 	// Shown only once the summary request is sent: a compaction cancelled before then has nothing to announce.
 	let expiryNotice: string | undefined;
+	const notifyOutcome = (ctx: ExtensionContext, record: CompactTrace) => {
+		const outcome = expiryOutcome(record);
+		if (outcome && ctx.hasUI) ctx.ui.notify(outcome.message, outcome.type);
+	};
 	const announceExpiryCompaction = (ctx: ExtensionContext) => {
 		if (expiryNotice !== undefined && ctx.hasUI) ctx.ui.notify(expiryNotice, "info");
 		expiryNotice = undefined;
@@ -360,6 +365,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			usage: entry.usage ? traceUsage(entry.usage) : undefined,
 			summaryChars: entry.summary.length,
 		});
+		// T3 Code shows a notice only while the compaction's turn is open; it closes at compaction_end, after this.
+		if (decision?.trigger === "expiry") notifyOutcome(ctx, decision);
 		// Pi redraws the chat after this handler returns; appending now would put the card above the summary.
 		const records = decision ? [decision, result] : [result];
 		flushCard();
@@ -420,7 +427,10 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const fallBack = (reason: string, mismatch?: PrefixMismatch) => {
 			const diff = mismatch?.captured === undefined ? undefined : { captured: mismatch.captured, rebuilt: mismatch.rebuilt };
 			decision = trace(ctx, { ...record, outcome: fromExpiry ? "cancelled" : "fallback", reason, mismatch: diff });
-			return fromExpiry ? { cancel: true } : undefined;
+			if (!fromExpiry) return undefined;
+			// Pi ends the compaction before session_compact_failed, too late for T3 Code to show a notice.
+			notifyOutcome(ctx, decision);
+			return { cancel: true };
 		};
 		if (event.reason === "overflow") return fallBack("the last request overflowed the context window");
 		const check = checkCachedPath(event.branchEntries, ctx.model);
