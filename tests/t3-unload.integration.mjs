@@ -6,6 +6,8 @@ import { join } from 'node:path';
 
 // A real Pi SDK session under a stub T3 MCP endpoint. The clock is moved 28.5 minutes past the
 // run's end; the extension must compact from the warm 1-hour cache before T3's 30-minute unload.
+// `stale` edits each request after the extension captured it, so the summary request's prefix differs, it is
+// refused before it is sent, and no compaction may be announced.
 // `hidden` adds a tool whose prepareLoadout hides another's declaration, as codemode's `only` mode does
 // under T3: the transcript declares the hidden tool, but Pi's requests leave it out.
 const dir = mkdtempSync(join(tmpdir(), 'cached-compaction-t3-unload-'));
@@ -35,6 +37,9 @@ const { default: extension } = await import('../index.ts');
 const { Type } = await import('@earendil-works/pi-ai');
 const tool = (name, rest = {}) => ({ name, label: name, description: `The ${name} fixture tool.`, parameters: Type.Object({}),
   execute: async () => ({ content: [{ type: 'text', text: name }], details: {} }), ...rest });
+const editing = pi => pi.on('context_with_system', event => ({
+  messages: event.messages.map(message => message.role === 'user' ? { ...message, content: `${JSON.stringify(message.content)} edited in flight` } : message),
+}));
 const hiding = pi => {
   pi.registerTool(tool('preview_dialog'));
   pi.registerTool(tool('scripts', { prepareLoadout: () => ({ hiddenDeclarations: ['preview_dialog'] }) }));
@@ -60,13 +65,16 @@ runtime.registerProvider('fixture', { api: 'anthropic-messages', baseUrl: 'https
   models: [{ id: 'fixture-model', name: 'Fixture', reasoning: true, input: ['text'], cost: { input: 1, output: 1, cacheRead: 0.1, cacheWrite: 1 }, contextWindow: 100000, maxTokens: 4096, promptCache: { short: 300, long: 3600 }, compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true } }] });
 const model = runtime.getModel('fixture', 'fixture-model');
 const settingsManager = SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: 1024, keepRecentTokens: 150 }, retry: { enabled: false } });
-const resourceLoader = new DefaultResourceLoader({ cwd: dir, agentDir: process.env.PI_CODING_AGENT_DIR, settingsManager, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: 'You are an offline integration fixture.', extensionFactories: relationship === 'hidden' ? [hiding, extension] : [extension] });
+const resourceLoader = new DefaultResourceLoader({ cwd: dir, agentDir: process.env.PI_CODING_AGENT_DIR, settingsManager, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: 'You are an offline integration fixture.', extensionFactories: relationship === 'hidden' ? [hiding, extension] : relationship === 'stale' ? [extension, editing] : [extension] });
 await resourceLoader.reload();
 const sessionManager = SessionManager.create(dir, join(dir, 'sessions'));
 const { session } = await createAgentSession({ cwd: dir, agentDir: process.env.PI_CODING_AGENT_DIR, modelRuntime: runtime, model, thinkingLevel: 'off', settingsManager, sessionManager, resourceLoader, tools: relationship === 'hidden' ? ['scripts', 'preview_dialog'] : [] });
 const errors = [];
 session.subscribe(event => { if (event.type === 'extension_error') errors.push(event); });
-await session.bindExtensions({});
+const notices = [];
+// Pi copies the UI context's own methods, so each one the extension calls is listed; notify records what the user sees.
+const uiContext = { notify: (message) => notices.push(message), setStatus: () => {}, theme: { fg: (_color, text) => text } };
+await session.bindExtensions({ uiContext, onError: error => errors.push(error) });
 const tracePath = join(process.env.PI_CODING_AGENT_DIR, 'cached-compaction.jsonl');
 const traces = () => existsSync(tracePath) ? readFileSync(tracePath, 'utf8').trim().split('\n').map(JSON.parse) : [];
 const realNow = Date.now;
@@ -83,7 +91,13 @@ try {
     await new Promise(resolve => setTimeout(resolve, 200));
   }
   const expiry = traces().find(entry => entry.event === 'expiry');
-  if (relationship === 'subagent') {
+  if (relationship === 'stale') {
+    const compact = traces().find(entry => entry.event === 'compact');
+    assert.equal(compact?.outcome, 'cancelled', JSON.stringify(compact));
+    assert.equal(sends, 3, 'the refused summary request was never sent');
+    assert.deepEqual(notices, [], 'a compaction that never started is not announced');
+    console.log(`stale: cancelled before sending (${compact.reason}), no notice`);
+  } else if (relationship === 'subagent') {
     assert.equal(expiry, undefined, 'a subagent must not compact at the T3 deadline');
     console.log('subagent: no compaction at the T3 unload deadline');
   } else {
@@ -95,6 +109,7 @@ try {
     assert.equal(compact?.outcome, 'cached', JSON.stringify(compact));
     assert.equal(sends, 4, 'one cached summary request after the three turns');
     assert.ok(traces().some(entry => entry.event === 'result'));
+    assert.equal(notices.filter(notice => notice.includes('Compacting')).length, 1, JSON.stringify(notices));
     if (relationship === 'hidden') {
       assert.ok(session.getActiveToolNames().includes('preview_dialog'), 'the hidden tool stays active');
       assert.ok(declared.length > 0 && declared.every(names => names?.includes('scripts') && !names.includes('preview_dialog')), JSON.stringify(declared));

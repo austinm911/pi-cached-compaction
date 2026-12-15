@@ -130,6 +130,12 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	/** When T3 Code's idle clock last started: it restarts when a run settles and when it opens Pi. */
 	let idleSince = Date.now();
 	let expiryCompaction = false;
+	// Shown only once the summary request is sent: a compaction cancelled before then has nothing to announce.
+	let expiryNotice: string | undefined;
+	const announceExpiryCompaction = (ctx: ExtensionContext) => {
+		if (expiryNotice !== undefined && ctx.hasUI) ctx.ui.notify(expiryNotice, "info");
+		expiryNotice = undefined;
+	};
 	let compactionTrigger: Trigger | undefined;
 	let decision: Extract<TraceRecord, { event: "compact" }> | undefined;
 	let traceError: string | undefined;
@@ -215,17 +221,17 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		trace(ctx, { event: "expiry", action: "compact", secondsLeft, contextTokens, t3UnloadInSeconds });
 		expiryCompaction = true;
 		stopTimer(ctx);
-		if (ctx.hasUI) {
-			ctx.ui.notify(t3UnloadInSeconds === undefined
-				? `Prompt cache expires in ${secondsLeft}s with ${formatTokens(contextTokens)} tokens of context. Compacting now, while the cache is warm.`
-				: `T3 Code stops this idle thread in ${t3UnloadInSeconds}s, before its cache expires. Compacting ${formatTokens(contextTokens)} tokens now, while the cache is warm.`, "info");
-		}
+		expiryNotice = t3UnloadInSeconds === undefined
+			? `Prompt cache expires in ${secondsLeft}s with ${formatTokens(contextTokens)} tokens of context. Compacting now, while the cache is warm.`
+			: `T3 Code stops this idle thread in ${t3UnloadInSeconds}s, before its cache expires. Compacting ${formatTokens(contextTokens)} tokens now, while the cache is warm.`;
 		ctx.compact({
 			onComplete: () => {
 				expiryCompaction = false;
+				expiryNotice = undefined;
 			},
 			onError: () => {
 				expiryCompaction = false;
+				expiryNotice = undefined;
 				if (ctx.isIdle()) startTimer(ctx, false);
 			},
 		});
@@ -455,6 +461,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const started = Date.now();
 		const sent = [...conversation, instruction];
 		let response: AssistantMessage;
+		// The bridge sends no payload to check, so its request starts here.
+		if (fromExpiry && !prefix) announceExpiryCompaction(ctx);
 		try {
 			response = await ctx.modelRegistry
 				.streamSimple(request.model, { messages: convertToLlm(sent) }, {
@@ -481,6 +489,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 								mismatch = built;
 								throw new Error(PREFIX_MISMATCH);
 							}
+							if (fromExpiry) announceExpiryCompaction(ctx);
 							return built.payload;
 						},
 					}
