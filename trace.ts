@@ -111,24 +111,36 @@ function formatCost(cost: number): string {
 	return `$${Number(cost.toPrecision(2))}`;
 }
 
-/** What a before-expiry compaction tells the user about how it ended: from the warm cache, or why not. */
-export function expiryOutcome(record: CompactTrace): { message: string; type: "info" | "warning" } | undefined {
+const MISSED_CACHE_PCT = 50;
+
+/**
+ * What the user is told once a compaction ends, for clients such as T3 Code that don't render the card. Before-expiry
+ * compactions always report. The others report only what the extension exists to prevent: a summary request that
+ * differs from the cached one, or that the provider did not serve from the cache.
+ */
+export function compactionNotice(record: CompactTrace): { message: string; type: "info" | "warning" } | undefined {
+	const expiry = record.trigger === "expiry";
 	if (record.outcome === "cached") {
 		if (!record.response) return undefined;
 		const { usage, seconds } = record.response;
 		const prompt = usage.input + usage.cacheRead + usage.cacheWrite;
 		const pct = prompt > 0 ? Math.floor((100 * usage.cacheRead) / prompt) : 0;
 		const cost = usage.cost > 0 ? `, ${formatCost(usage.cost)}` : "";
+		if (prompt > 0 && pct < MISSED_CACHE_PCT) {
+			return {
+				message: `Compacted ${formatTokens(record.tokensBefore)} tokens but missed the prompt cache: ${pct}% read from cache${cost}. If this repeats, an extension is probably changing requests after pi-cached-compaction sees them. Log: ${TRACE_PATH_LABEL}`,
+				type: "warning",
+			};
+		}
+		if (!expiry) return undefined;
 		return {
 			message: `Compacted ${formatTokens(record.tokensBefore)} tokens from the warm cache in ${Math.round(seconds)}s, ${pct}% read from cache${cost}.`,
 			type: "info",
 		};
 	}
-	if (!record.reason) return undefined;
-	return {
-		message: `Couldn't compact from the warm cache: ${record.reason}. This thread will compact the normal way when you return.`,
-		type: "warning",
-	};
+	if (!record.reason || (!expiry && !record.mismatch)) return undefined;
+	const then = expiry ? "This thread will compact the normal way when you return." : "Using Pi's compaction instead.";
+	return { message: `Couldn't compact from the warm cache: ${record.reason}. ${then}`, type: "warning" };
 }
 
 export function comparison(record: CompactTrace): { text: string; ratio: number } | undefined {

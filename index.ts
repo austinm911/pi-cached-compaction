@@ -28,9 +28,9 @@ import { runsUnderT3, T3_IDLE_UNLOAD_MS, unloadCompactAt } from "./t3-unload.ts"
 import { CHECKPOINT_TYPE, captureIdentity, identityMismatch, makeCheckpoint, restoreCheckpoint } from "./request-checkpoint.ts";
 import {
 	appendTrace,
+	compactionNotice,
 	comparison,
 	describeTrace,
-	expiryOutcome,
 	formatDuration,
 	formatRemaining,
 	formatTokens,
@@ -134,8 +134,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	// Shown only once the summary request is sent: a compaction cancelled before then has nothing to announce.
 	let expiryNotice: string | undefined;
 	const notifyOutcome = (ctx: ExtensionContext, record: CompactTrace) => {
-		const outcome = expiryOutcome(record);
-		if (outcome && ctx.hasUI) ctx.ui.notify(outcome.message, outcome.type);
+		const notice = compactionNotice(record);
+		if (notice && ctx.hasUI) ctx.ui.notify(notice.message, notice.type);
 	};
 	const announceExpiryCompaction = (ctx: ExtensionContext) => {
 		if (expiryNotice !== undefined && ctx.hasUI) ctx.ui.notify(expiryNotice, "info");
@@ -366,7 +366,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			summaryChars: entry.summary.length,
 		});
 		// T3 Code shows a notice only while the compaction's turn is open; it closes at compaction_end, after this.
-		if (decision?.trigger === "expiry") notifyOutcome(ctx, decision);
+		if (decision?.outcome === "cached") notifyOutcome(ctx, decision);
 		// Pi redraws the chat after this handler returns; appending now would put the card above the summary.
 		const records = decision ? [decision, result] : [result];
 		flushCard();
@@ -427,10 +427,9 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const fallBack = (reason: string, mismatch?: PrefixMismatch) => {
 			const diff = mismatch?.captured === undefined ? undefined : { captured: mismatch.captured, rebuilt: mismatch.rebuilt };
 			decision = trace(ctx, { ...record, outcome: fromExpiry ? "cancelled" : "fallback", reason, mismatch: diff });
-			if (!fromExpiry) return undefined;
-			// Pi ends the compaction before session_compact_failed, too late for T3 Code to show a notice.
+			// Pi ends a cancelled compaction before session_compact_failed, too late for T3 Code to show a notice.
 			notifyOutcome(ctx, decision);
-			return { cancel: true };
+			return fromExpiry ? { cancel: true } : undefined;
 		};
 		if (event.reason === "overflow") return fallBack("the last request overflowed the context window");
 		const check = checkCachedPath(event.branchEntries, ctx.model);

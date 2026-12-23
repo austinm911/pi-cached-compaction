@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { comparison, type CompactTrace, type TraceUsage } from "../trace.ts";
+import { compactionNotice, comparison, type CompactTrace, type TraceUsage } from "../trace.ts";
 
 const cached = (usage: Partial<TraceUsage>, piEstimate: CompactTrace["piEstimate"]): CompactTrace => ({
 	event: "compact",
@@ -22,4 +22,24 @@ test("the card compares a cached compaction with Pi's: by cost when the model ha
 		comparison(cached({ input: 2, cacheRead: 39_559, cacheWrite: 457_879 }, { input: 186_000, cost: 0 }))?.text,
 		"vs Pi's compaction: 2.5× as much, 458k tokens not from cache instead of ~186k",
 	);
+});
+
+test("a compaction that missed the cache warns whatever started it, and a hit reports only before expiry", () => {
+	const missed = cached({ input: 4, cacheRead: 60_174, cacheWrite: 306_210, cost: 2.56 }, undefined);
+	const hit = cached({ input: 4, cacheRead: 374_375, cacheWrite: 2_557 }, undefined);
+	for (const trigger of ["manual", "threshold", "expiry"] as const) {
+		const notice = compactionNotice({ ...missed, trigger });
+		assert.equal(notice?.type, "warning");
+		assert.match(notice.message, /missed the prompt cache: 16% read from cache, \$2\.6\./);
+	}
+	assert.equal(compactionNotice({ ...hit, trigger: "threshold" }), undefined);
+	assert.equal(compactionNotice({ ...hit, trigger: "expiry" })?.type, "info");
+});
+
+test("a summary request that differs from the cached one warns, and an ordinary fallback outside expiry stays quiet", () => {
+	const fallback: CompactTrace = { event: "compact", trigger: "threshold", model: "m", outcome: "fallback", reason: "the prompt cache has expired", tokensBefore: 0, cwd: "/" };
+	assert.equal(compactionNotice(fallback), undefined);
+	const differs = compactionNotice({ ...fallback, reason: 'request field "tools" differs', mismatch: { captured: "a", rebuilt: "b" } });
+	assert.equal(differs?.message, "Couldn't compact from the warm cache: request field \"tools\" differs. Using Pi's compaction instead.");
+	assert.match(compactionNotice({ ...fallback, trigger: "expiry", outcome: "cancelled" })?.message ?? "", /when you return\.$/);
 });

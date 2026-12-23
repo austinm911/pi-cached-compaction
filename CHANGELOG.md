@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Warn when any compaction misses the prompt cache or the summary request differs from the cached one. Clients without the result card, such as T3 Code, showed nothing, so two weeks of misses went unnoticed.
 - Say how a before-expiry compaction ended: how much of the summary request was read from the cache and what it cost, or why it could not compact from the cache. Clients without the result card, such as T3 Code, showed nothing after the start notice.
 - Announce a before-expiry compaction only once its summary request is sent. A compaction refused before then said "Compacting now" and then did nothing.
 - Leave the tools a `prepareLoadout` hook hides (codemode's `only` mode, as under T3 Code) out of the summary request, as Pi leaves them out of every request. Their declarations made the rebuilt `tools` differ from the cached request, so before-expiry compactions were cancelled and `/compact` fell back to Pi's uncached compaction. Checkpoints keep the hidden set for recovery.
